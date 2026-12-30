@@ -96,9 +96,15 @@ jobs:
         run: |
           cp build/firefox-release/firefox-updates.json build/web/firefox-updates.json
           if git ls-remote --exit-code --heads origin gh-pages > /dev/null; then
-            git fetch origin gh-pages
+            git fetch --depth=2 origin gh-pages
+            prev_ref=""
             if git cat-file -e FETCH_HEAD:firefox-updates.json 2>/dev/null; then
-              git show FETCH_HEAD:firefox-updates.json > "$RUNNER_TEMP/previous-firefox-updates.json"
+              prev_ref="FETCH_HEAD"
+            elif git cat-file -e FETCH_HEAD~1:firefox-updates.json 2>/dev/null; then
+              prev_ref="FETCH_HEAD~1"
+            fi
+            if [ -n "$prev_ref" ]; then
+              git show "${prev_ref}:firefox-updates.json" > "$RUNNER_TEMP/previous-firefox-updates.json"
               python3 src/scripts/firefox-update.py check-feed build/web/firefox-updates.json "$RUNNER_TEMP/previous-firefox-updates.json"
             fi
           fi
