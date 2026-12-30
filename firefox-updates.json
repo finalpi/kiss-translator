@@ -1,0 +1,18 @@
+{
+  "addons": {
+    "finalpi@outlook.com": {
+      "updates": [
+        {
+          "version": "2.2.10",
+          "update_link": "https://github.com/finalpi/kiss-translator/releases/download/v2.2.10/kiss-translator_v2.2.10_firefox.xpi",
+          "update_hash": "sha256:a09b5db85c0d0cdb1aa6fc43aa413bccdaedb4cf6cab2b21caa3ee015bc0897a",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "140.0"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
