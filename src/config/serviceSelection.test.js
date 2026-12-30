@@ -1,8 +1,10 @@
 import { OPT_TRANS_BUILTINAI } from "./api";
 import {
   availableApiForScene,
+  enabledApiCapabilities,
   isApiAvailableFor,
   normalizeApiCapabilities,
+  supportedApiCapabilities,
   supportsApiCapability,
 } from "./serviceSelection";
 import { createBuiltinInstance } from "../builtin-plugins";
@@ -11,6 +13,7 @@ test.each([
   ["chrome", true],
   ["edge", true],
   ["firefox", true],
+  ["thunderbird", false],
   ["web", false],
   ["userscript", false],
   ["", false],
@@ -27,7 +30,7 @@ test.each([
         const external = {
           provider: {
             apiVersion: 1,
-            implementation: { kind: "script" },
+            implementation: { kind: "declarative" },
             capabilities: { translate: {} },
           },
         };
@@ -64,7 +67,26 @@ test("installed native models only appear in scenes matching their actual task",
   ).toBe(false);
 });
 
-test("an installed layout model cannot advertise an unsupported compute backend", () => {
+test("Lite ignores a saved LocalAI scene selection without changing its record", () => {
+  const original = process.env.REACT_APP_LITE;
+  const saved = Object.freeze({
+    apiSlug: "local-custom",
+    apiType: "LocalAI",
+    modelRef: "hy-mt2-1.8b",
+  });
+  const scene = { apiSlug: saved.apiSlug };
+  process.env.REACT_APP_LITE = "true";
+  try {
+    expect(supportsApiCapability(saved, "translate")).toBe(false);
+    expect(availableApiForScene(scene, [saved])).toBeUndefined();
+  } finally {
+    if (original === undefined) delete process.env.REACT_APP_LITE;
+    else process.env.REACT_APP_LITE = original;
+  }
+  expect(availableApiForScene(scene, [saved])).toBe(saved);
+});
+
+test("an installed layout model offers layout analysis on both supported backends", () => {
   const api = {
     apiType: "LocalAI",
     sourceType: "local",
@@ -73,10 +95,16 @@ test("an installed layout model cannot advertise an unsupported compute backend"
     device: "webgpu",
   };
   const context = { installedModels: new Set([api.modelRef]) };
-  expect(isApiAvailableFor(api, "analyzeLayout", context)).toBe(false);
+  expect(isApiAvailableFor(api, "analyzeLayout", context)).toBe(true);
   expect(
     isApiAvailableFor({ ...api, device: "wasm" }, "analyzeLayout", context)
   ).toBe(true);
+  expect(
+    isApiAvailableFor({ ...api, device: "webnn" }, "analyzeLayout", context)
+  ).toBe(false);
+  const disabled = { ...api, enabledCapabilities: [] };
+  expect(supportedApiCapabilities(disabled)).toEqual(["analyzeLayout"]);
+  expect(enabledApiCapabilities(disabled)).toEqual([]);
 });
 
 test("native snapshots restrict scene features while preserving legacy tags", () => {

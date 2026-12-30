@@ -54,18 +54,17 @@ export const BUILTIN_PLACEHOLDERS = ["{{ }}", "{ }", "[ ]", "[[ ]]"];
 export const BUILTIN_PLACETAGS = ["i", "a", "b", "x", "span"];
 export const PLACETAG_FORMATS = ["compact", "attribute"]; // 占位符格式：简洁格式、属性格式
 
-export const defaultNobatchPrompt = `You are a professional, authentic machine translation engine.`;
-export const defaultNobatchUserPrompt = `# Context
+export const defaultNobatchPrompt = `You are a professional, authentic machine translation engine.
+
+# Context
 Title: ${INPUT_PLACE_TITLE}
 Description: ${INPUT_PLACE_DESCRIPTION}
 Summary: ${INPUT_PLACE_SUMMARY}
-${INPUT_PLACE_CONTEXT}
+Context: ${INPUT_PLACE_CONTEXT}
 Tone: ${INPUT_PLACE_TONE}
 
-# Glossary:
-${INPUT_PLACE_GLOSSARY}
-
-# Task
+${INPUT_PLACE_GLOSSARY}`;
+export const defaultNobatchUserPrompt = `# Task
 Translate the Source Text below to ${INPUT_PLACE_TO}.
 1. Use the Context to ensure accuracy.
 2. Adapt the wording to match the specified Tone.
@@ -107,34 +106,34 @@ Output: {"translations":[{"id":1,"text":"一个<b>React</b>组件","sourceLangua
 
 Fail-safe: On any error, return {"translations":[]}.`;
 
-export const defaultSystemPromptXml = `Act as a professional machine translation engine. Output raw XML format only (<root><t id="0">...</t></root>). No Markdown fences, no conversational filler.`;
-
-export const defaultSystemPromptLines = `Act as a professional machine translation engine. Output raw text lines in "ID | Text" format strictly. No Markdown fences, no conversational filler.`;
-
-export const defaultSystemPromptJson = `Act as a professional machine translation engine. Output a raw JSON array strictly. No Markdown fences, no conversational filler.`;
-
-export const defaultBatchUserPromptLines = `${INPUT_PLACE_CONTEXT}
-${INPUT_PLACE_GLOSSARY}
-${INPUT_PLACE_TONE}
-Translate each numbered line below into ${INPUT_PLACE_TO}. Maintain the exact "{id} | {translation}" format for each line. Preserve all HTML-like tags, and keep <br> for internal newlines. Output ONLY the translated result without any additional explanation:
-${INPUT_PLACE_SEGMENTS}`;
-
-export const defaultBatchUserPromptXml = `${INPUT_PLACE_TITLE}
+export const defaultSystemPromptXml = `Act as a professional machine translation engine. Output raw XML format only (<root><t id="0">...</t></root>). No Markdown fences, no conversational filler.
+${INPUT_PLACE_TITLE}
 ${INPUT_PLACE_DESCRIPTION}
 ${INPUT_PLACE_SUMMARY}
 ${INPUT_PLACE_CONTEXT}
 ${INPUT_PLACE_GLOSSARY}
-${INPUT_PLACE_TONE}
-Translate the text within each <t id="..."> tag below into ${INPUT_PLACE_TO}. Maintain the exact <t id="..."> tag structure and id attributes. Preserve all internal HTML-like tags. Output ONLY the translated XML result without any additional explanation:
-${INPUT_PLACE_SEGMENTS}`;
+${INPUT_PLACE_TONE}`;
 
-export const defaultBatchUserPromptJson = `${INPUT_PLACE_TITLE}
+export const defaultSystemPromptLines = `Act as a professional machine translation engine. Output raw text lines in "ID | Text" format strictly. No Markdown fences, no conversational filler.
+${INPUT_PLACE_CONTEXT}
+${INPUT_PLACE_GLOSSARY}
+${INPUT_PLACE_TONE}`;
+
+export const defaultSystemPromptJson = `Act as a professional machine translation engine. Output a raw JSON array strictly. No Markdown fences, no conversational filler.
+${INPUT_PLACE_TITLE}
 ${INPUT_PLACE_DESCRIPTION}
 ${INPUT_PLACE_SUMMARY}
 ${INPUT_PLACE_CONTEXT}
 ${INPUT_PLACE_GLOSSARY}
-${INPUT_PLACE_TONE}
-Translate the text field of each object in the JSON array below into ${INPUT_PLACE_TO}. Keep the id unchanged and output a raw JSON array. Output ONLY the translated JSON result without any additional explanation:
+${INPUT_PLACE_TONE}`;
+
+export const defaultBatchUserPromptLines = `Translate each numbered line below into ${INPUT_PLACE_TO}. Maintain the exact "{id} | {translation}" format for each line. Preserve all HTML-like tags, and keep <br> for internal newlines. Output ONLY the translated result without any additional explanation:
+${INPUT_PLACE_SEGMENTS}`;
+
+export const defaultBatchUserPromptXml = `Translate the text within each <t id="..."> tag below into ${INPUT_PLACE_TO}. Maintain the exact <t id="..."> tag structure and id attributes. Preserve all internal HTML-like tags. Output ONLY the translated XML result without any additional explanation:
+${INPUT_PLACE_SEGMENTS}`;
+
+export const defaultBatchUserPromptJson = `Translate the text field of each object in the JSON array below into ${INPUT_PLACE_TO}. Keep the id unchanged and output a raw JSON array. Output ONLY the translated JSON result without any additional explanation:
 ${INPUT_PLACE_SEGMENTS}`;
 
 // const defaultSubtitlePrompt = `Goal: Convert raw subtitle event JSON into a clean, sentence-based JSON array.
@@ -545,8 +544,133 @@ Cover these aspects:
 
 Output plain text only. No markdown, no formatting, no headers.`;
 
+export const SHARED_VIDEO_USER_PREFIX =
+  "Title: {{title}}\nDescription: {{description}}\n\nTranscript:\n{{transcript}}";
+
+export function buildCombinedContextSummaryPrompt(videoSummaryPrompt = {}) {
+  const summarySystem = String(videoSummaryPrompt?.systemPrompt || "").trim();
+  const rawUser = String(videoSummaryPrompt?.userPrompt || "").trim();
+  const systemHasTranscript = summarySystem.includes("{{transcript}}");
+  const isStandardUserPrefix =
+    (!rawUser && !systemHasTranscript) ||
+    rawUser === SHARED_VIDEO_USER_PREFIX ||
+    (rawUser.includes("{{transcript}}") &&
+      rawUser
+        .replace(
+          /Title:\s*\{\{title\}\}|Description:\s*\{\{description\}\}|Transcript:\s*\{\{transcript\}\}/g,
+          ""
+        )
+        .trim() === "");
+
+  let userPrompt = SHARED_VIDEO_USER_PREFIX;
+  if (!rawUser && systemHasTranscript) {
+    // 自定义 systemPrompt 已承载 {{transcript}} 且 userPrompt 留空时，不重复拼接完整字幕前缀；
+    // 若系统模板也缺少标题或简介占位符，仅补充轻量元数据头供 Task 1 上下文分析使用。
+    const missingMetaLines = [];
+    if (!summarySystem.includes("{{title}}")) {
+      missingMetaLines.push("Title: {{title}}");
+    }
+    if (!summarySystem.includes("{{description}}")) {
+      missingMetaLines.push("Description: {{description}}");
+    }
+    userPrompt = missingMetaLines.join("\n");
+  } else if (!isStandardUserPrefix) {
+    if (rawUser.includes("{{transcript}}")) {
+      // 自定义用户模板已包含 {{transcript}} 时直接复用为主体，避免与 SHARED_VIDEO_USER_PREFIX 叠加导致字幕原稿重复展开；
+      // 若缺少 {{title}} 或 {{description}}（且 systemPrompt 中也未包含），则前置轻量标题/简介头保障 Task 1 上下文完整。
+      const missingMetaLines = [];
+      if (
+        !rawUser.includes("{{title}}") &&
+        !summarySystem.includes("{{title}}")
+      ) {
+        missingMetaLines.push("Title: {{title}}");
+      }
+      if (
+        !rawUser.includes("{{description}}") &&
+        !summarySystem.includes("{{description}}")
+      ) {
+        missingMetaLines.push("Description: {{description}}");
+      }
+      userPrompt = missingMetaLines.length
+        ? `${missingMetaLines.join("\n")}\n\n${rawUser}`
+        : rawUser;
+    } else {
+      userPrompt = `${SHARED_VIDEO_USER_PREFIX}\n\nAdditional instructions for <summary>:\n${rawUser}`;
+    }
+  }
+
+  const systemPrompt = `Complete two separate tasks using the provided video title, description, and transcript.
+
+Output EXACTLY two XML blocks and nothing else outside them:
+<context>
+...
+</context>
+<summary>
+...
+</summary>
+
+Task 1 (<context> block):
+${summarizeSystemPrompt}
+
+Task 2 (<summary> block):
+${summarySystem || "Summarize the video clearly in {{to}} using Markdown."}`;
+
+  return {
+    systemPrompt,
+    userPrompt,
+  };
+}
+
+export function stripThinkBlocks(raw = "") {
+  let text = String(raw || "");
+  const leadingClosedThink = /^\s*<think>[\s\S]*?<\/think>/i;
+  while (leadingClosedThink.test(text)) {
+    text = text.replace(leadingClosedThink, "");
+  }
+  // 仅当输出头部仍处于未闭合的 <think> 推理块中时返回空串，避免正文提及字面量 <think> 截断后续内容。
+  if (/^\s*<think>/i.test(text)) {
+    return "";
+  }
+  return text.trim();
+}
+
+export function extractClosedContextBlock(raw = "") {
+  const cleaned = stripThinkBlocks(raw);
+  if (!cleaned) return "";
+  const match = cleaned.match(/<context>([\s\S]*?)<\/context>/i);
+  return (match?.[1] || "").trim();
+}
+
+export function parseCombinedContextSummaryResponse(raw = "") {
+  const text = stripThinkBlocks(raw);
+  if (!text) return { context: "", summary: "" };
+  const contextMatch = text.match(/<context>([\s\S]*?)<\/context>/i);
+  if (contextMatch) {
+    // 仅在闭合 </context> 之后的切片中贪婪匹配至最后一个 </summary>，
+    // 避免 <context> 正文提及 <summary>、标签乱序或总结内嵌 <details><summary>...</summary></details> 导致错提与截断。
+    const afterContext = text.slice(
+      contextMatch.index + contextMatch[0].length
+    );
+    const summaryMatch = afterContext.match(/<summary>([\s\S]*)<\/summary>/i);
+    return {
+      context: (contextMatch[1] || "").trim(),
+      summary: (summaryMatch?.[1] || "").trim(),
+    };
+  }
+  // 存在未闭合或乱序的 <context>/<summary> 标签时，不得提取 summary，也不得把带标签残片当作纯文本 context 缓存。
+  if (/<\/?(?:context|summary)\b[^>]*>/i.test(text)) {
+    return {
+      context: "",
+      summary: "",
+    };
+  }
+  return {
+    context: text,
+    summary: "",
+  };
+}
+
 export const defaultContextSummaryPrompt = Object.freeze({
   systemPrompt: summarizeSystemPrompt,
-  userPrompt:
-    "Title: {{title}}\nDescription: {{description}}\n\nTranscript:\n{{transcript}}",
+  userPrompt: SHARED_VIDEO_USER_PREFIX,
 });

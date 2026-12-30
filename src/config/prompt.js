@@ -22,17 +22,17 @@ import {
   defaultDictUserPrompt,
   defaultSubtitlePrompt,
   API_SPE_TYPES,
-  GEMINI_GENERATE_CONTENT_URL,
-  OPT_TRANS_GEMINI,
   DEFAULT_API_LIST,
   OPT_TRANS_SYSTEM_TTS,
   OPT_TRANS_LOCALAI,
 } from "./api";
+import { migrateGeminiUrlToV3 } from "./migrations/v3";
 import { normalizeApiCapabilities } from "./serviceSelection";
 import { supportsServiceFeature } from "../providers/features";
 import { withBuiltinProvider } from "../builtin-plugins";
 import {
   getPluginPromptOptions,
+  pluginPromptSlug,
   selectedPluginPrompt,
   isPluginPromptSlug,
   imagePromptText,
@@ -148,6 +148,29 @@ export const PRESET_PROMPTS = [
     userPrompt,
     category: PROMPT_CATEGORY_VLM,
     systemPrompt: "",
+  })),
+  ...[
+    [
+      "vlm-image-translation",
+      "图片翻译",
+      'Translate all visible text into {{to}}. Return exactly {"format":"text","translation":{"text":"your complete translation","targetLanguage":"{{to}}","format":"text"}}. Omit original text and layout.',
+    ],
+    [
+      "vlm-image-bilingual",
+      "双语解析",
+      'Extract all visible original text in reading order and translate it into {{to}}. Return exactly {"format":"text","text":"the complete original text","translation":{"text":"the complete translation","targetLanguage":"{{to}}","format":"text"}}. Omit layout.',
+    ],
+  ].map(([slug, name, userPrompt]) => ({
+    slug,
+    name,
+    nameKey:
+      slug === "vlm-image-translation"
+        ? "preset_prompt_image_translation"
+        : "preset_prompt_image_bilingual",
+    userPrompt,
+    category: PROMPT_CATEGORY_VLM,
+    systemPrompt: "",
+    protocol: "image-json",
   })),
   {
     slug: PROMPT_SLUG_NOBATCH_TRANSLATION_CONCISE,
@@ -615,10 +638,49 @@ export function getVlmPromptOptions(prompts = [], api) {
   return [
     ...getPluginPromptOptions(api, "vlm"),
     ...getPromptOptions(prompts, PROMPT_CATEGORY_VLM),
-  ];
+  ].filter(
+    (prompt) =>
+      prompt.protocol !== "image-json" ||
+      Boolean(
+        api?.provider?.capabilities?.parseImage?.includesTranslation ||
+          api?.provider?.capabilities?.parseImage?.includesLayout
+      )
+  );
+}
+
+export function resolveVlmPromptSlug(slug, api) {
+  const provider = api?.provider;
+  const source = provider?.source;
+  if (
+    source?.serviceId !== "vision" ||
+    !["index-translate", "openai-compatible-bundle"].includes(source.pluginId)
+  )
+    return slug;
+  for (const id of ["image-translation", "image-bilingual"]) {
+    if (
+      slug === pluginPromptSlug(provider, "vlm", id) &&
+      !provider.defaultPrompts?.vlm?.some((prompt) => prompt.id === id)
+    )
+      return `vlm-${id}`;
+  }
+  return slug;
+}
+
+export function resolveVlmPromptDefinition(userPrompts = [], slug, api) {
+  slug = resolveVlmPromptSlug(slug, api);
+  if (
+    isPluginPromptSlug(slug) ||
+    (!slug && api?.provider?.implementation?.kind !== "native")
+  )
+    return selectedPluginPrompt(api, "vlm", slug);
+  const prompt = findPromptBySlug(userPrompts, slug);
+  return prompt?.category === PROMPT_CATEGORY_VLM
+    ? prompt
+    : findPromptBySlug([], DEFAULT_VLM_PROMPT_SLUG);
 }
 
 export function resolveVlmPrompt(userPrompts = [], slug, api) {
+  slug = resolveVlmPromptSlug(slug, api);
   if (isPluginPromptSlug(slug))
     return imagePromptText(selectedPluginPrompt(api, "vlm", slug));
   const prompt = findPromptBySlug(userPrompts, slug);
@@ -943,9 +1005,6 @@ export function migrateSettingPromptsToV2(setting = {}) {
   return nextSetting;
 }
 
-/**
- * 从Interactions API改回generateContent API的补救
- */
 export function migrateSettingToV3(setting = {}) {
   if (!setting || typeof setting !== "object") {
     return setting;
@@ -960,24 +1019,7 @@ export function migrateSettingToV3(setting = {}) {
   }
 
   const transApis = Array.isArray(v2Setting.transApis)
-    ? v2Setting.transApis.map((apiSetting) => {
-        if (apiSetting?.apiType !== OPT_TRANS_GEMINI) {
-          return apiSetting;
-        }
-
-        const url = apiSetting.url || "";
-        if (
-          url.includes("generativelanguage.googleapis.com") &&
-          url.includes("interactions")
-        ) {
-          return {
-            ...apiSetting,
-            url: GEMINI_GENERATE_CONTENT_URL,
-          };
-        }
-
-        return apiSetting;
-      })
+    ? v2Setting.transApis.map(migrateGeminiUrlToV3)
     : v2Setting.transApis;
 
   return {
@@ -994,9 +1036,12 @@ export function migrateSettingToV4(setting = {}) {
   const apis = Array.isArray(previous.transApis)
     ? previous.transApis.map(normalizeApiCapabilities)
     : previous.transApis;
-  const added = [OPT_TRANS_SYSTEM_TTS, OPT_TRANS_LOCALAI]
-    .filter((type) => !apis?.some((api) => api.apiType === type))
-    .map((type) => DEFAULT_API_LIST.find((api) => api.apiType === type));
+  // Lite 的默认列表不含 LocalAI，迁移仅补入当前版本提供的预设。
+  const added = DEFAULT_API_LIST.filter(
+    ({ apiType }) =>
+      [OPT_TRANS_SYSTEM_TTS, OPT_TRANS_LOCALAI].includes(apiType) &&
+      !apis?.some((api) => api.apiType === apiType)
+  );
   const migrated = {
     ...previous,
     version: SETTINGS_VERSION_V4,
@@ -1347,6 +1392,7 @@ export function resolveApiPromptSettings(
       if (!prompt) continue;
       next[systemKey] =
         slot === "vlm" ? imagePromptText(prompt) : prompt.systemPrompt;
+      if (slot === "vlm") next.vlmProtocol = prompt.protocol;
       if (userKey) next[userKey] = prompt.userPrompt;
       if (
         (slot === "batch" && next.useBatchFetch) ||

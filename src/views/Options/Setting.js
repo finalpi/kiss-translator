@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import Box from "@mui/material/Box";
+import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
-import EditIcon from "@mui/icons-material/Edit";
+import { EditIcon } from "../../components/icons";
 import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
+import MenuCheckGlyph from "../../components/MenuCheckGlyph";
 import Link from "@mui/material/Link";
 import { useSetting } from "../../hooks/Setting";
 import { useI18n } from "../../hooks/I18n";
@@ -39,7 +41,6 @@ import {
   MSG_CONTEXT_MENUS,
   MSG_UPDATE_CSP,
   DEFAULT_HTTP_TIMEOUT,
-  getSettingVersion,
   OPT_LANGS_TO_REVERSED as OPT_LANGS_TO,
 } from "../../config";
 import { useShortcut } from "../../hooks/Shortcut";
@@ -54,8 +55,7 @@ import {
 import { sendBgMsg } from "../../libs/msg";
 import { tryClearCaches } from "../../libs/cache";
 import { LogLevel, logger } from "../../libs/log";
-import UploadButton from "./UploadButton";
-import DownloadButton from "./DownloadButton";
+import OverviewBackup from "./OverviewBackup";
 import ValidationInput from "../../hooks/ValidationInput";
 import OverviewHero from "./OverviewHero";
 import FabAppearanceSetting from "./FabAppearanceSetting";
@@ -74,31 +74,39 @@ function ShortcutItem({ action, label }) {
  * 展示扩展版快捷键的组件 (仅 Extension 模式)
  */
 export function ExtCommands() {
-  const [commands, setCommands] = useState([]);
+  // 查询完成前先隐藏入口，避免管理按钮在命令列表出现前闪现。
+  const [commands, setCommands] = useState(null);
   const i18n = useI18n();
   const alert = useAlert();
 
   useEffect(() => {
-    if (browser?.commands?.getAll) {
-      browser.commands
-        .getAll()
-        .then((cmds) => {
-          if (cmds) {
-            setCommands(cmds.filter((c) => c.description));
-          }
-        })
-        .catch((err) => {
-          logger.child("options").error("fetch commands error:", err);
-        });
+    let active = true;
+    async function loadCommands() {
+      let rows = [];
+      try {
+        const cmds = await browser?.commands?.getAll?.();
+        rows = cmds?.filter((cmd) => cmd.description) ?? [];
+      } catch (err) {
+        logger.child("options").error("fetch commands error:", err);
+      }
+      if (active) setCommands(rows);
     }
+    loadCommands();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  if (!commands || commands.length === 0) return null;
+  if (commands === null) return null;
 
+  const ua = navigator.userAgent;
   const handleEdit = () => {
     let url = "chrome://extensions/shortcuts";
-    const ua = navigator.userAgent;
-    if (ua.includes("Firefox/")) {
+    if (ua.includes("Thunderbird")) {
+      alert.info(i18n("thunderbird_shortcut_edit_hint"));
+      return;
+    }
+    if (ua.includes("Firefox")) {
       alert.info(i18n("firefox_shortcut_edit_hint"));
       return;
     }
@@ -116,6 +124,19 @@ export function ExtCommands() {
       window.open(url, "_blank");
     }
   };
+
+  if (commands.length === 0) {
+    // Chromium 的 UA 也包含 Safari，但只有 Chromium 有对应的快捷键页面。
+    const isSafari =
+      /Safari/i.test(ua) &&
+      !/Chrome|Chromium|Edg|OPR|Firefox|Thunderbird/i.test(ua);
+    if (isSafari) return null;
+    return (
+      <Button onClick={handleEdit} startIcon={<EditIcon />}>
+        {i18n("shortcuts_setting")} ({i18n("edit")})
+      </Button>
+    );
+  }
 
   return (
     <Box>
@@ -246,9 +267,6 @@ export default function Settings() {
       case "csplist":
         isExt && sendBgMsg(MSG_UPDATE_CSP, { csplist: value });
         break;
-      case "orilist":
-        isExt && sendBgMsg(MSG_UPDATE_CSP, { orilist: value });
-        break;
       default:
     }
     updateSetting({
@@ -262,24 +280,6 @@ export default function Settings() {
       alert.success(i18n("clear_success"));
     } else {
       alert.error(i18n("clear_failed"));
-    }
-  };
-
-  // Resolve the backup schema before merging with the current settings.
-  // FAB preferences live in their own storage key, so restore them separately.
-  const handleImport = async (data) => {
-    try {
-      const { fab: importedFab, ...imported } = JSON.parse(data);
-      updateSetting({ ...imported, version: getSettingVersion(imported) });
-      if (
-        importedFab &&
-        typeof importedFab === "object" &&
-        !Array.isArray(importedFab)
-      ) {
-        updateFab(importedFab);
-      }
-    } catch (err) {
-      logger.child("options").error("import setting", err);
     }
   };
 
@@ -324,21 +324,7 @@ export default function Settings() {
     <Box>
       <OverviewHero />
       <Stack spacing={3}>
-        {/* 数据导入导出控制条 */}
-        <Stack
-          direction="row"
-          alignItems="center"
-          spacing={2}
-          useFlexGap
-          flexWrap="wrap"
-        >
-          <UploadButton text={i18n("import")} handleImport={handleImport} />
-          <DownloadButton
-            handleData={() => JSON.stringify({ ...setting, fab }, null, 2)}
-            text={i18n("export")}
-            fileName={`kiss-setting_v2_${Date.now()}.json`}
-          />
-        </Stack>
+        <OverviewBackup />
 
         {/* 基础参数网格配置区 */}
         <Box className="kt-overview-settings">
@@ -512,10 +498,21 @@ export default function Settings() {
                 onChange={handleChange}
                 SelectProps={{
                   multiple: true,
+                  // 多选关闭态 trigger 显示纯文本 join；勾选字形只留在菜单行内。
+                  renderValue: (selected) =>
+                    selected
+                      .map((item) => i18n(`touch_tap_${item}`))
+                      .join(", "),
                 }}
               >
                 {[0, 2, 3, 4, 5, 6, 7].map((item) => (
                   <MenuItem key={item} value={item}>
+                    <MenuCheckGlyph
+                      checked={
+                        Array.isArray(touchModes) && touchModes.includes(item)
+                      }
+                      style={{ marginRight: 10 }}
+                    />
                     {i18n(`touch_tap_${item}`)}
                   </MenuItem>
                 ))}
@@ -662,10 +659,24 @@ export default function Settings() {
           onChange={handleChange}
           SelectProps={{
             multiple: true,
+            // 多选关闭态 trigger 显示纯文本 join；勾选字形只留在菜单行内。
+            renderValue: (selected) =>
+              selected
+                .map(
+                  (langKey) =>
+                    OPT_LANGS_TO.find(([k]) => k === langKey)?.[1] ?? langKey
+                )
+                .join(", "),
           }}
         >
           {OPT_LANGS_TO.map(([langKey, langName]) => (
             <MenuItem key={langKey} value={langKey}>
+              <MenuCheckGlyph
+                checked={
+                  Array.isArray(skipLangs) && skipLangs.includes(langKey)
+                }
+                style={{ marginRight: 10 }}
+              />
               {langName}
             </MenuItem>
           ))}
@@ -753,7 +764,10 @@ export default function Settings() {
             <TextField
               size="small"
               label={i18n("disabled_orilist")}
-              helperText={i18n("pattern_helper")}
+              helperText={i18n(
+                "plugin_origin_rules_merged",
+                "已启用插件声明的 Origin 地址由宿主另外去重合并，不写入此名单。"
+              )}
               name="orilist"
               value={orilist}
               onChange={handleChange}

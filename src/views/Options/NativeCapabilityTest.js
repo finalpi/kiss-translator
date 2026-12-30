@@ -1,9 +1,19 @@
 import { useI18n } from "../../hooks/I18n";
-import { ServiceTestCard, ServiceTestResult } from "./ServiceForm";
+import {
+  ServiceTestCard,
+  ServiceTestResult,
+  useServiceTestTiming,
+} from "./ServiceForm";
 import { capabilityLabelKeys } from "../../providers/capabilityLabels";
 import { enabledApiCapabilities } from "../../config/serviceSelection";
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, MenuItem, TextField } from "@mui/material";
+import {
+  Alert,
+  Button,
+  CircularProgress,
+  MenuItem,
+  TextField,
+} from "@mui/material";
 import {
   createTestInput,
   structuredTestSamples,
@@ -29,6 +39,7 @@ export default function NativeCapabilityTest({ api, translationTest }) {
   const [result, setResult] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [timing, startTiming] = useServiceTestTiming();
   const [audioUrl, setAudioUrl] = useState("");
   const active = useRef(null);
   useEffect(() => {
@@ -73,6 +84,7 @@ export default function NativeCapabilityTest({ api, translationTest }) {
     [audioUrl]
   );
   const test = async () => {
+    const finishTiming = startTiming();
     setBusy(true);
     setError("");
     setResult("");
@@ -108,16 +120,31 @@ export default function NativeCapabilityTest({ api, translationTest }) {
       assets.clear();
       if (active.current === job) {
         active.current = null;
+        finishTiming();
         setBusy(false);
       }
     }
   };
   return (
     <ServiceTestCard
+      timing={timing}
       actions={
         <>
-          <Button disabled={busy || !names.includes(capability)} onClick={test}>
-            {i18n("plugin_run_test")}
+          <Button
+            disabled={busy || !names.includes(capability)}
+            onClick={test}
+            aria-busy={busy}
+            startIcon={
+              busy ? (
+                <CircularProgress
+                  size={16}
+                  color="inherit"
+                  aria-label={i18n("plugin_test_running")}
+                />
+              ) : undefined
+            }
+          >
+            {i18n(busy ? "plugin_test_running" : "plugin_run_test")}
           </Button>
           <Button disabled={!busy} onClick={() => active.current?.cancel()}>
             {i18n("cancel")}

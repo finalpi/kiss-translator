@@ -1,19 +1,9 @@
-jest.mock("../hooks/Setting", () => ({
-  SettingProvider: ({ children }) => children,
-}));
-jest.mock(
-  "../hooks/M3Theme",
-  () =>
-    ({ children }) =>
-      children
-);
+import { ThemeProvider, createTheme } from "@mui/material/styles";
 jest.mock("../libs/msg", () => ({ sendTabMsg: jest.fn() }));
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Simulate } from "react-dom/test-utils";
-import TouchTranslateControl, {
-  TouchTranslateStatus,
-} from "./TouchTranslateControl";
+import TouchTranslateControl from "./TouchTranslateControl";
 import {
   EVENT_KISS_INNER,
   MSG_TOUCH_TRANSLATE_MODE_SET,
@@ -41,7 +31,7 @@ describe("touch mode controls", () => {
     dispatch = jest.fn(({ args }) => ({
       touchTranslate: {
         mode: args?.mode || "off",
-        direction: "left",
+        direction: args?.direction || "left",
         supported: true,
       },
     }));
@@ -74,16 +64,68 @@ describe("touch mode controls", () => {
       args: undefined,
     });
     expect(mockSave).not.toHaveBeenCalled();
-    await select("swipe");
+    await select("swipe-left");
     expect(dispatch).toHaveBeenLastCalledWith({
       action: MSG_TOUCH_TRANSLATE_MODE_SET,
-      args: { mode: "swipe" },
+      args: { mode: "swipe", direction: "left" },
     });
-    expect(mockSave).toHaveBeenCalledWith({ touchMode: "swipe" });
+    expect(mockSave).toHaveBeenCalledWith({
+      touchMode: "swipe",
+      touchDirection: "left",
+    });
     expect(container.textContent).toContain("touch_left");
     await select("off");
     expect(mockSave).toHaveBeenCalledTimes(2);
     expect(mockSave).toHaveBeenLastCalledWith({ touchMode: "off" });
+  });
+
+  test("switches both swipe directions and rejects an unconfirmed direction", async () => {
+    await render();
+    await select("swipe-right");
+    expect(mockSave).toHaveBeenLastCalledWith({
+      touchMode: "swipe",
+      touchDirection: "right",
+    });
+    expect(container.querySelector('[role="combobox"]').textContent).toBe(
+      "touch_right"
+    );
+    await select("swipe-left");
+    expect(mockSave).toHaveBeenLastCalledWith({
+      touchMode: "swipe",
+      touchDirection: "left",
+    });
+    expect(container.querySelector('[role="combobox"]').textContent).toBe(
+      "touch_left"
+    );
+    mockSave.mockClear();
+    dispatch.mockReturnValue({
+      touchTranslate: { mode: "swipe", direction: "left", supported: true },
+    });
+    await select("swipe-right");
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]').textContent).toBe(
+      "touch_failed"
+    );
+  });
+
+  test("compact control overrides the filled theme minimum height", async () => {
+    const theme = createTheme({
+      components: {
+        MuiTextField: { defaultProps: { variant: "filled" } },
+        MuiFilledInput: { styleOverrides: { root: { minHeight: 48 } } },
+      },
+    });
+    await act(async () =>
+      root.render(
+        <ThemeProvider theme={theme}>
+          <TouchTranslateControl processActions={dispatch} compact />
+        </ThemeProvider>
+      )
+    );
+    const input = container.querySelector(".MuiFilledInput-root");
+    expect(getComputedStyle(input).minHeight).toBe("40px");
+    expect(getComputedStyle(input).height).toBe("40px");
+    expect(container.querySelector("label")).toBeNull();
   });
 
   test("opens the menu in the document body when no theme root exists", async () => {
@@ -125,25 +167,6 @@ describe("touch mode controls", () => {
     expect(mockSave).not.toHaveBeenCalled();
   });
 
-  test("the independent status bar saves off when closed", async () => {
-    dispatch.mockImplementation(({ args }) => ({
-      touchTranslate: {
-        mode: args?.mode || "tap",
-        supported: true,
-        direction: "right",
-      },
-    }));
-    await act(async () => {
-      root.render(<TouchTranslateStatus processActions={dispatch} />);
-    });
-    expect(container.querySelector('[role="status"]')).not.toBeNull();
-    await act(async () => {
-      container.querySelector("button").click();
-    });
-    expect(container.querySelector('[role="status"]')).toBeNull();
-    expect(mockSave).toHaveBeenCalledWith({ touchMode: "off" });
-  });
-
   test("hides on a mouse-only desktop", async () => {
     Object.defineProperty(navigator, "maxTouchPoints", {
       configurable: true,
@@ -164,7 +187,7 @@ describe("touch mode controls", () => {
     await render();
     await select("tap");
     dispatch.mockRejectedValue(new Error("No receiver"));
-    await select("swipe");
+    await select("swipe-left");
     expect(container.querySelector('[role="combobox"]').textContent).toBe(
       "touch_tap"
     );
@@ -204,59 +227,12 @@ describe("touch mode controls", () => {
   test("keeps the applied mode and reports a persistence failure", async () => {
     mockSave.mockRejectedValueOnce(new Error("Storage unavailable"));
     await render();
-    await select("swipe");
+    await select("swipe-left");
     expect(container.querySelector('[role="combobox"]').textContent).toBe(
       "touch_left"
     );
     expect(container.querySelector('[role="alert"]').textContent).toBe(
       "touch_save_failed"
     );
-  });
-
-  test("keeps status feedback visible after off fails to save and allows retry", async () => {
-    dispatch.mockImplementation(({ args }) => ({
-      touchTranslate: {
-        mode: args?.mode || "tap",
-        supported: true,
-        direction: "right",
-      },
-    }));
-    mockSave.mockRejectedValueOnce(new Error("Storage unavailable"));
-    await act(async () => {
-      root.render(<TouchTranslateStatus processActions={dispatch} />);
-    });
-    await act(async () => container.querySelector("button").click());
-    expect(container.querySelector('[role="alert"]').textContent).toBe(
-      "touch_save_failed"
-    );
-    await act(async () => container.querySelector("button").click());
-    expect(mockSave).toHaveBeenCalledTimes(2);
-    expect(mockSave).toHaveBeenLastCalledWith({ touchMode: "off" });
-    expect(container.querySelector('[role="status"]')).toBeNull();
-  });
-
-  test("blocks repeated status actions until persistence finishes", async () => {
-    let finishSave;
-    mockSave.mockImplementationOnce(
-      () => new Promise((resolve) => (finishSave = resolve))
-    );
-    dispatch.mockImplementation(({ args }) => ({
-      touchTranslate: {
-        mode: args?.mode || "tap",
-        supported: true,
-        direction: "right",
-      },
-    }));
-    await act(async () => {
-      root.render(<TouchTranslateStatus processActions={dispatch} />);
-    });
-    await act(async () => {
-      container.querySelector("button").click();
-      container.querySelector("button").click();
-    });
-    expect(mockSave).toHaveBeenCalledTimes(1);
-    expect(container.querySelector("button").disabled).toBe(true);
-    await act(async () => finishSave());
-    expect(container.querySelector('[role="status"]')).toBeNull();
   });
 });

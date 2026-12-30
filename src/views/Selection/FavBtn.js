@@ -1,12 +1,11 @@
 import IconButton from "@mui/material/IconButton";
-import FavoriteIcon from "@mui/icons-material/Favorite";
-import FavoriteBorderIcon from "@mui/icons-material/FavoriteBorder";
+import { FavoriteBorderIcon, FavoriteIcon } from "../../components/icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useFavWords } from "../../hooks/FavWords";
 import { logger } from "../../libs/log";
 import { useSetting } from "../../hooks/Setting";
 import { EVENT_FAVORITE_WORD_CHANGE } from "../../config";
-import { normalizeWordForms } from "../../libs/favoriteWordForms";
+import { useFavoriteFormsEnrichment } from "../../fork/useFavoriteFormsEnrichment";
 
 const EMPTY_FORMS = [];
 function notifyFavorite(word, receipt) {
@@ -22,6 +21,73 @@ function notifyFavorite(word, receipt) {
   );
 }
 
+function hasFavoriteSource(source) {
+  return Boolean(
+    (typeof source?.sentence === "string" && source.sentence.trim()) ||
+      (typeof source?.url === "string" && source.url.trim())
+  );
+}
+
+function dispatchFavoriteWordChange(word, isFavorite) {
+  document.dispatchEvent(
+    new CustomEvent(EVENT_FAVORITE_WORD_CHANGE, {
+      detail: { word, isFavorite },
+    })
+  );
+}
+
+function AutoFavWordEffect({ word, source = null }) {
+  const { favWords, mergeWords, isLoading } = useFavWords();
+  const pending = useRef(false);
+  const autoAttempt = useRef(null);
+  const hasSource = hasFavoriteSource(source);
+
+  useEffect(() => {
+    if (
+      !isLoading &&
+      !pending.current &&
+      word &&
+      !favWords[word] &&
+      autoAttempt.current !== word
+    ) {
+      // 自动收藏采用增量写入且同一词仅尝试一次，避免取消收藏后被立即重新收藏或失败后死循环重试。
+      autoAttempt.current = word;
+      pending.current = true;
+      (async () => {
+        try {
+          const receipt = await (hasSource
+            ? mergeWords([word], { source })
+            : mergeWords([word]));
+          dispatchFavoriteWordChange(word, Boolean(receipt.value[word]));
+        } catch (err) {
+          logger.child("fav-btn").info("set fav", err);
+        } finally {
+          pending.current = false;
+        }
+      })();
+    }
+  }, [favWords, hasSource, isLoading, mergeWords, source, word]);
+
+  return null;
+}
+
+/**
+ * 独立的无渲染自动收藏组件。
+ * 仅在划词翻译框启用 autoFavWord 时挂载内部存储订阅，避免在未开启或非划词场景产生额外开销。
+ */
+export function AutoFavWord({ word, source = null }) {
+  const { context, setting } = useSetting();
+  const shouldAutoCollect = Boolean(
+    context === "tranbox" && setting?.tranboxSetting?.autoFavWord && word
+  );
+
+  if (!shouldAutoCollect) {
+    return null;
+  }
+
+  return <AutoFavWordEffect word={word} source={source} />;
+}
+
 /**
  * Favorite word button with a heart icon.
  *
@@ -29,6 +95,7 @@ function notifyFavorite(word, receipt) {
  * @param {string} props.word - Word to add to or remove from favorites.
  * @param {string} props.title - Hover tooltip text.
  * @param {{sentence?: string, url?: string}|null} props.source - Optional webpage source metadata.
+ * @param {boolean} [props.autoCollect=true] - Whether this button triggers automatic collection on mount.
  */
 export default function FavBtn({
   word,
@@ -36,6 +103,7 @@ export default function FavBtn({
   forms = EMPTY_FORMS,
   ready = true,
   source = null,
+  autoCollect = true,
 }) {
   // Read favorite words and the toggle action from useFavWords.
   const { favWords, toggleFav, mergeWords, updateWordForms, isLoading } =
@@ -44,14 +112,12 @@ export default function FavBtn({
   const [loading, setLoading] = useState(false);
   const pending = useRef(false);
   const autoAttempt = useRef(null);
-  const enrichmentAttempt = useRef(null);
   const isFavorite = Boolean(favWords[word]);
-  const autoCollect =
-    context === "tranbox" && setting?.tranboxSetting?.autoFavWord;
-  const hasSource = Boolean(
-    (typeof source?.sentence === "string" && source.sentence.trim()) ||
-      (typeof source?.url === "string" && source.url.trim())
-  );
+  const shouldAutoCollect =
+    autoCollect &&
+    context === "tranbox" &&
+    setting?.tranboxSetting?.autoFavWord;
+  const hasSource = hasFavoriteSource(source);
 
   // Toggle the favorite state on click.
   const saveFavorite = useCallback(
@@ -84,13 +150,13 @@ export default function FavBtn({
   );
 
   useEffect(() => {
-    if (!autoCollect) autoAttempt.current = null;
+    if (!shouldAutoCollect) autoAttempt.current = null;
     if (
       !isLoading &&
       ready &&
       !loading &&
       !pending.current &&
-      autoCollect &&
+      shouldAutoCollect &&
       word &&
       !favWords[word] &&
       autoAttempt.current !== word
@@ -99,37 +165,9 @@ export default function FavBtn({
       autoAttempt.current = word;
       void saveFavorite(true);
     }
-  }, [autoCollect, favWords, saveFavorite, word, isLoading, loading, ready]);
+  }, [shouldAutoCollect, favWords, saveFavorite, word, isLoading, loading, ready]);
 
-  useEffect(() => {
-    if (
-      !ready ||
-      isLoading ||
-      pending.current ||
-      !isFavorite ||
-      !updateWordForms
-    )
-      return;
-    const incoming = normalizeWordForms(forms);
-    const existing = normalizeWordForms(favWords[word]?.forms);
-    if (!incoming.some((form) => !existing.includes(form))) return;
-    const attempt = JSON.stringify([word, incoming]);
-    if (enrichmentAttempt.current === attempt) return;
-    enrichmentAttempt.current = attempt;
-    pending.current = true;
-    setLoading(true);
-    void updateWordForms(word, incoming)
-      .then((receipt) => {
-        if (receipt.changed) notifyFavorite(word, receipt);
-      })
-      .catch((err) =>
-        logger.child("fav-btn").info("update favorite forms", err)
-      )
-      .finally(() => {
-        pending.current = false;
-        setLoading(false);
-      });
-  }, [
+  useFavoriteFormsEnrichment({
     ready,
     isLoading,
     isFavorite,
@@ -138,7 +176,10 @@ export default function FavBtn({
     word,
     updateWordForms,
     loading,
-  ]);
+    pending,
+    setLoading,
+    notifyFavorite,
+  });
 
   return (
     <IconButton

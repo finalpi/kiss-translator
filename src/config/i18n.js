@@ -13,6 +13,7 @@ import { SETTINGS_I18N } from "./locales/settings";
 import { ASR_I18N } from "./locales/asr";
 import { IMAGE_TRANSLATE_I18N } from "./locales/imageTranslate";
 import { RU_I18N } from "./i18n.ru";
+import { AR_I18N } from "./i18n.ar";
 
 export const UI_LANGS = [
   ["en", "English"],
@@ -23,6 +24,7 @@ export const UI_LANGS = [
   ["tr", "Türkçe"],
   ["vi", "Tiếng Việt"],
   ["ru", "Русский"],
+  ["ar", "العربية"],
 ];
 
 export const I18N = {
@@ -630,6 +632,26 @@ export const I18N = {
     tr: `Orijinal Metin Stili`,
     vi: "Kiểu văn bản gốc",
   },
+  fab_toggle_style: {
+    zh: "切换译文样式",
+    zh_TW: "切換譯文樣式",
+    en: "Switch translation style",
+    ja: "翻訳スタイルを切り替え",
+    ko: "번역 스타일 전환",
+    tr: "Çeviri stilini değiştir",
+    vi: "Chuyển kiểu hiển thị bản dịch",
+    ru: "Переключить стиль перевода",
+  },
+  fab_open_translation: {
+    zh: "打开翻译面板",
+    zh_TW: "開啟翻譯面板",
+    en: "Open translation panel",
+    ja: "翻訳パネルを開く",
+    ko: "번역 패널 열기",
+    tr: "Çeviri panelini aç",
+    vi: "Mở bảng dịch",
+    ru: "Открыть панель перевода",
+  },
   text_style_alt: {
     zh: `译文样式`,
     en: `Text Style`,
@@ -1198,13 +1220,14 @@ export const I18N = {
     vi: "3. Đối với một số mô hình nhỏ (ví dụ Hy-MT2-1.8B), nên ưu tiên chọn Dịch từng câu (Concise) hoặc Dịch hàng loạt (LINE).",
   },
   about_api_4: {
-    zh: `4、理论上，所有翻译接口，都可以通过自定义接口 (Custom) 的形式使用。`,
-    en: `4. In theory, all translation interfaces can be used by configuring them as a custom interface.`,
-    zh_TW: `4. 理論上，所有翻譯介面都可以透過自訂介面（Custom）的方式來使用。`,
-    ja: `4. 理論的には、すべての翻訳インターフェースはカスタム（Custom）インターフェースとして設定することで利用できます。`,
-    ko: `4. 이론적으로 모든 번역 인터페이스는 커스텀(Custom) 인터페이스로 설정하여 사용할 수 있습니다.`,
-    tr: `4. Teorik olarak, tüm çeviri arayüzleri özel bir arayüz olarak yapılandırılarak kullanılabilir.`,
-    vi: "4. In theory, all translation interfaces can be used by configuring them as a custom interface.",
+    zh: `4、如需接入其他第三方或自定义接口，推荐使用纯声明式「接口插件」（单文件 JSON）。`,
+    en: `4. To connect other third-party or custom APIs, use pure declarative Service Plugins (single-file JSON).`,
+    zh_TW: `4、如需接入其他第三方或自訂介面，推薦使用純聲明式「介面外掛」（單檔案 JSON）。`,
+    ja: `4. その他のサードパーティ製やカスタム API を接続するには、純粋な宣言的「API プラグイン」（単一 JSON ファイル）の使用を推奨します。`,
+    ko: `4. 기타 서드파티 또는 사용자 지정 API를 연동하려면 순수 선언형 'API 플러그인'(단일 JSON 파일)을 사용하는 것을 권장합니다.`,
+    tr: `4. Diğer üçüncü taraf veya özel API'leri bağlamak için saf bildirimsel Hizmet Eklentilerini (tek dosya JSON) kullanmanız önerilir.`,
+    vi: "4. Để kết nối các API bên thứ ba hoặc tùy chỉnh khác, hãy sử dụng Plugin dịch vụ khai báo thuần túy (tệp JSON đơn).",
+    ru: "4. Для подключения других сторонних или пользовательских API рекомендуется использовать декларативные плагины сервисов (один JSON-файл).",
   },
   about_api_proxy: {
     zh: `查看自建一个翻译接口代理`,
@@ -2094,13 +2117,14 @@ export const I18N = {
     vi: "The local sync passphrase has been cleared.",
   },
   sync_encrypt_key_change_failed: {
-    zh: `修改口令失败。请保留旧口令和新口令，检查网络后重试；如果曾有部分数据已用新口令写入云端，必要时请清空远端同步文件后重新同步。`,
-    en: `Failed to change the passphrase. Keep both the old and new passphrases, check your network, and retry. If some cloud data was already written with the new passphrase, clear the remote sync files and sync again if needed.`,
-    zh_TW: `修改密碼失敗。請保留舊密碼和新密碼，檢查網路後重試；如果已有部分資料用新密碼寫入雲端，必要時請清空遠端同步檔案後重新同步。`,
-    ja: `パスフレーズの変更に失敗しました。旧パスフレーズと新パスフレーズの両方を保管し、ネットワークを確認してから再試行してください。一部のクラウドデータが新しいパスフレーズで書き込まれている場合は、必要に応じてリモート同期ファイルを削除してから再同期してください。`,
-    ko: `암호문 변경에 실패했습니다. 기존 암호문과 새 암호문을 모두 보관하고 네트워크를 확인한 뒤 다시 시도하세요. 일부 클라우드 데이터가 이미 새 암호문으로 쓰인 경우 필요하면 원격 동기화 파일을 비운 뒤 다시 동기화하세요.`,
-    tr: `Parola değiştirme işlemi başarısız oldu. Hem eski hem de yeni parolayı saklayın, ağınızı kontrol edin ve tekrar deneyin. Yeni parola ile bulut verilerine zaten bazı veriler yazılmışsa, uzaktan senkronizasyon dosyalarını temizleyin ve gerekirse tekrar senkronize edin`,
-    vi: "Failed to change the passphrase. Keep both the old and new passphrases, check your network, and retry. If some cloud data was already written with the new passphrase, clear the remote sync files and sync again if needed.",
+    zh: "修改口令失败。请保留新旧口令，检查网络，用相同的新旧口令重试。已完成的类别会自动跳过。",
+    en: "Could not change the passphrase. Keep both passphrases, check your connection and retry with the same old and new passphrases. Completed categories will be skipped.",
+    zh_TW:
+      "修改密碼失敗。請保留新舊密碼，檢查網路後用相同的新舊密碼重試。已完成的類別將自動略過。",
+    ja: "パスフレーズを変更できませんでした。新旧両方を保管し、接続を確認して同じ新旧パスフレーズで再試行してください。完了済みのカテゴリはスキップされます。",
+    ko: "암호를 변경하지 못했습니다. 두 암호를 모두 보관하고 연결을 확인한 후 동일한 이전 암호와 새 암호로 다시 시도하세요. 완료한 범주는 건너뜁니다.",
+    tr: "Parola değiştirilemedi. İki parolayı da saklayın, bağlantınızı kontrol edin ve aynı eski ve yeni parolalarla yeniden deneyin. Tamamlanan kategoriler atlanır.",
+    vi: "Không đổi được mật khẩu. Hãy giữ cả hai mật khẩu, kiểm tra kết nối và thử lại với cùng mật khẩu cũ và mới. Các mục đã hoàn tất sẽ được bỏ qua.",
   },
   sync_now: {
     zh: `立即同步`,
@@ -2317,6 +2341,15 @@ export const I18N = {
     ko: `Firefox에서는 확장 기능 단축키 관리 페이지를 직접 열 수 없습니다. 주소 표시줄에 about:addons를 입력한 다음 톱니바퀴 메뉴에서 “확장 기능 단축키 관리”를 선택하세요.`,
     tr: `Firefox, uzantı kısayolu yöneticisini doğrudan açamaz. Adres çubuğuna about:addons yazın, ardından dişli menüsünden “Uzantı Kısayollarını Yönet” seçeneğini belirleyin.`,
     vi: `Firefox không thể mở trực tiếp trình quản lý phím tắt tiện ích. Nhập about:addons vào thanh địa chỉ, sau đó chọn Quản lý Phím tắt Tiện ích từ menu bánh răng.`,
+  },
+  thunderbird_shortcut_edit_hint: {
+    zh: `Thunderbird 无法直接打开扩展快捷键管理页面。请从应用菜单打开“附加组件和主题”，然后点击齿轮菜单中的“管理扩展快捷键”。`,
+    en: `Thunderbird cannot open the extension shortcut manager directly. Open Add-ons and Themes from the application menu, then select "Manage Extension Shortcuts" from the gear menu.`,
+    zh_TW: `Thunderbird 無法直接開啟擴充套件快速鍵管理頁面。請從應用程式選單開啟「附加元件與佈景主題」，然後在齒輪選單中選擇「管理擴充套件快速鍵」。`,
+    ja: `Thunderbird では拡張機能のショートカット管理ページを直接開けません。アプリケーションメニューから「アドオンとテーマ」を開き、歯車メニューから「拡張機能のショートカットキーの管理」を選択してください。`,
+    ko: `Thunderbird에서는 확장 기능 단축키 관리 페이지를 직접 열 수 없습니다. 애플리케이션 메뉴에서 “부가 기능 및 테마”를 연 다음 톱니바퀴 메뉴에서 “확장 기능 단축키 관리”를 선택하세요.`,
+    tr: `Thunderbird, uzantı kısayolu yöneticisini doğrudan açamaz. Uygulama menüsünden “Eklentiler ve Temalar”ı açın, ardından dişli menüsünden “Uzantı Kısayollarını Yönet” seçeneğini belirleyin.`,
+    vi: `Thunderbird không thể mở trực tiếp trình quản lý phím tắt tiện ích. Mở “Tiện ích và chủ đề” từ menu ứng dụng, sau đó chọn “Quản lý phím tắt tiện ích” từ menu bánh răng.`,
   },
   hide_fab_button: {
     zh: `隐藏悬浮按钮`,
@@ -3565,6 +3598,60 @@ export const I18N = {
     tr: `Özet İstemi`,
     vi: `Lời nhắc tóm tắt`,
   },
+  combine_context_and_video_summary: {
+    zh: `与智能上下文合并单次请求`,
+    en: `Combine with AI context in one request`,
+    zh_TW: `與智慧上下文合併單次請求`,
+    ja: `AIコンテキストと1回のリクエストに統合`,
+    ko: `AI 컨텍스트와 단일 요청으로 통합`,
+    tr: `AI bağlamı ile tek istekte birleştir`,
+    vi: `Gộp với ngữ cảnh AI trong một yêu cầu`,
+  },
+  combine_context_and_video_summary_hint: {
+    zh: `在智能上下文分析时通过单次请求同时输出翻译上下文与视频总结，省去重复输入与思考开销，打开侧栏即可直接查看；手动点击重新生成仍走独立请求`,
+    en: `Generate both translation context and video summary in a single request during AI context analysis to save input and thinking tokens; manual regeneration still runs independently`,
+    zh_TW: `在智慧上下文分析時透過單次請求同時輸出翻譯上下文與影片總結，省去重複輸入與思考開銷，打開側欄即可直接查看；手動點擊重新生成仍走獨立請求`,
+    ja: `AIコンテキスト分析時に1回のリクエストで翻訳コンテキストと動画要約を同時生成し、入力・思考トークンを節約します（手動再生成は独立実行）`,
+    ko: `AI 컨텍스트 분석 시 단일 요청으로 번역 컨텍스트와 동영상 요약을 동시에 생성해 입력 및 추론 토큰을 절감합니다 (수동 재생성은 독립 실행)`,
+    tr: `AI bağlam analizi sırasında tek istekte hem çeviri bağlamını hem video özetini üreterek girdi ve düşünme tokenlarından tasarruf sağlar`,
+    vi: `Tạo đồng thời ngữ cảnh dịch và tóm tắt video trong một yêu cầu để tiết kiệm token đầu vào và suy luận; tạo lại thủ công vẫn chạy độc lập`,
+  },
+  combine_context_and_video_summary_requires_context: {
+    zh: `需先在下方「详细控制」中开启「增强智能上下文」才能激活此功能`,
+    en: `Enable "Enhanced Intelligent Context" in Detailed Controls below to activate this option`,
+    zh_TW: `需先在下方「詳細控制」中開啟「增強智慧上下文」才能啟用此功能`,
+    ja: `下の「詳細コントロール」で「強化インテリジェントコンテキスト」を有効にすると使用できます`,
+    ko: `아래 "상세 제어"에서 "강화 지능형 컨텍스트"를 먼저 활성화해야 사용할 수 있습니다`,
+    tr: `Bu seçeneği etkinleştirmek için aşağıdaki Ayrıntılı Kontroller'den "Gelişmiş Akıllı İçerik" özelliğini açın`,
+    vi: `Cần bật "Ngữ cảnh thông minh nâng cao" trong Điều khiển chi tiết bên dưới để kích hoạt tùy chọn này`,
+  },
+  combine_context_and_video_summary_requires_same_api: {
+    zh: `需将「视频总结」与「增强智能上下文」设为同一接口服务才能开启合并`,
+    en: `Select the same API service for both Video Summary and Enhanced Intelligent Context to enable combining`,
+    zh_TW: `需將「影片總結」與「增強智慧上下文」設為同一介面服務才能開啟合併`,
+    ja: `動画要約と強化インテリジェントコンテキストに同じ API サービスを設定すると統合できます`,
+    ko: `동영상 요약과 강화 지능형 컨텍스트에 동일한 API 서비스를 설정해야 통합할 수 있습니다`,
+    tr: `Birleştirmeyi etkinleştirmek için Video Özeti ve Gelişmiş Akıllı İçerik için aynı API hizmetini seçin`,
+    vi: `Cần chọn cùng một dịch vụ API cho Tóm tắt video và Ngữ cảnh thông minh nâng cao để bật tính năng gộp`,
+  },
+  combine_context_and_video_summary_unsupported_builtin: {
+    zh: `Chrome 内置 AI 暂不支持与智能上下文合并单次请求`,
+    en: `Chrome Built-in AI does not support combining with AI context in a single request`,
+    zh_TW: `Chrome 內建 AI 暫不支援與智慧上下文合併單次請求`,
+    ja: `Chrome 組み込み AI は AI コンテキストとの統合リクエストに対応していません`,
+    ko: `Chrome 내장 AI는 AI 컨텍스트와의 단일 요청 통합을 지원하지 않습니다`,
+    tr: `Chrome Yerleşik AI, AI bağlamı ile tek istekte birleştirmeyi desteklemez`,
+    vi: `AI tích hợp của Chrome chưa hỗ trợ gộp với ngữ cảnh AI trong một yêu cầu`,
+  },
+  combine_context_and_video_summary_requires_stream: {
+    zh: `需使用支持流式输出且未关闭流式的接口服务，避免阻塞首屏字幕`,
+    en: `Requires an API service that supports streaming with streaming enabled to avoid delaying first-screen subtitles`,
+    zh_TW: `需使用支援串流輸出且未關閉串流的介面服務，避免阻塞首屏字幕`,
+    ja: `初回の字幕表示を遅延させないため、ストリーミング出力に対応し有効化された API サービスが必要です`,
+    ko: `첫 화면 자막 지연을 방지하기 위해 스트리밍을 지원하고 스트리밍이 활성화된 API 서비스가 필요합니다`,
+    tr: `İlk ekran altyazılarını geciktirmemek için akış destekli ve akışı etkinleştirilmiş bir API hizmeti gerekir`,
+    vi: `Cần dịch vụ API hỗ trợ truyền phát trực tuyến và đã bật chế độ truyền phát để tránh làm trễ phụ đề đầu tiên`,
+  },
   video_summary_service_helper: {
     zh: `启用后可在 YouTube 侧栏一键对视频字幕原稿生成结构化要点总结`,
     en: `Generate structured bullet-point summaries of the video transcript in the YouTube sidebar`,
@@ -3845,13 +3932,14 @@ export const I18N = {
     vi: `Quản lý API và mô hình AI`,
   },
   options_sync_description: {
-    zh: `跨设备同步配置、规则与生词本`,
-    en: `Sync settings, rules, and vocabulary across devices`,
-    zh_TW: `跨裝置同步設定、規則與生詞本`,
-    ja: `設定、ルール、単語帳を端末間で同期`,
-    ko: `기기 간 설정, 규칙 및 단어장 동기화`,
-    tr: `Ayarları, kuralları ve sözcükleri cihazlar arasında eşitleyin`,
-    vi: `Đồng bộ cài đặt, quy tắc và từ vựng giữa các thiết bị`,
+    zh: "选择跨设备同步的数据",
+    en: "Choose what to sync across devices",
+    zh_TW: "選擇跨裝置同步的資料",
+    ja: "端末間で同期するデータを選択",
+    ko: "기기 간 동기화할 데이터 선택",
+    tr: "Cihazlar arasında eşitlenecek verileri seçin",
+    vi: "Chọn dữ liệu đồng bộ giữa các thiết bị",
+    ru: "Выберите данные для синхронизации между устройствами",
   },
   options_words_description: {
     zh: `生词本与学习记录`,
@@ -3988,23 +4076,23 @@ export const I18N = {
     tr: `Çeviri stilleri`,
     vi: `Kiểu hiển thị bản dịch`,
   },
-  settings_custom_css: {
-    zh: `自定义 CSS`,
-    en: `Custom CSS`,
-    zh_TW: `自訂 CSS`,
-    ja: `カスタム CSS`,
-    ko: `사용자 정의 CSS`,
-    tr: `Özel CSS`,
-    vi: `CSS tùy chỉnh`,
+  settings_style_cycle: {
+    zh: `快捷切换样式`,
+    en: `Style cycling`,
+    zh_TW: `快速切換樣式`,
+    ja: `スタイルの切り替え`,
+    ko: `스타일 순환 전환`,
+    tr: `Stiller arasında geçiş`,
+    vi: `Chuyển nhanh kiểu hiển thị`,
   },
-  settings_custom_css_description: {
-    zh: `为译文编写附加样式规则`,
-    en: `Create additional presentation rules for translated text`,
-    zh_TW: `為譯文建立額外樣式規則`,
-    ja: `翻訳文に追加の表示ルールを作成します`,
-    ko: `번역문에 추가 표시 규칙을 만듭니다`,
-    tr: `Çevrilen metin için ek görünüm kuralları oluşturur`,
-    vi: `Tạo thêm quy tắc hiển thị cho văn bản dịch`,
+  settings_style_cycle_description: {
+    zh: `快捷键按勾选顺序轮换样式，清空列表可停用。刷新网页后生效。`,
+    en: `The shortcut cycles through styles in selection order. Clear the list to disable it. Reload the page to apply changes.`,
+    zh_TW: `快速鍵依勾選順序輪換樣式，清空清單即可停用。重新載入網頁後生效。`,
+    ja: `ショートカットで選択順にスタイルを切り替えます。リストを空にすると無効になります。ページを再読み込みすると反映されます。`,
+    ko: `단축키로 선택한 순서대로 스타일을 전환합니다. 목록을 비우면 전환이 꺼집니다. 페이지를 새로고침하면 적용됩니다.`,
+    tr: `Kısayol, stiller arasında seçim sırasıyla geçiş yapar. Devre dışı bırakmak için listeyi temizleyin. Değişiklikleri uygulamak için sayfayı yenileyin.`,
+    vi: `Phím tắt chuyển kiểu hiển thị theo thứ tự đã chọn. Xóa hết danh sách để tắt. Tải lại trang để áp dụng thay đổi.`,
   },
   settings_style_library: {
     zh: `样式库`,
@@ -5818,6 +5906,24 @@ export const I18N = {
     tr: `Gelişmiş Akıllı İçerik`,
     vi: "Ngữ cảnh thông minh nâng cao",
   },
+  ai_segmentation_timeout_fallback: {
+    zh: `AI 断句超时，已降级为规则断句`,
+    en: `AI segmentation timed out, fell back to rule-based segmentation`,
+    zh_TW: `AI 斷句逾時，已降級為規則斷句`,
+    ja: `AI文分割がタイムアウトしたため、ルール分割にフォールバックしました`,
+    ko: `AI 문장 분할 시간이 초과되어 규칙 기반 분할로 전환되었습니다`,
+    tr: `AI cümle bölme zaman aşımına uğradı, kural tabanlı bölmeye geçildi`,
+    vi: `Tách câu AI quá thời gian, đã chuyển sang tách câu theo quy tắc`,
+  },
+  ai_segmentation_failed_fallback: {
+    zh: `AI 断句失败，已降级为规则断句`,
+    en: `AI segmentation failed, fell back to rule-based segmentation`,
+    zh_TW: `AI 斷句失敗，已降級為規則斷句`,
+    ja: `AI文分割に失敗したため、ルール分割にフォールバックしました`,
+    ko: `AI 문장 분할에 실패하여 규칙 기반 분할로 전환되었습니다`,
+    tr: `AI cümle bölme başarısız oldu, kural tabanlı bölmeye geçildi`,
+    vi: `Tách câu AI thất bại, đã chuyển sang tách câu theo quy tắc`,
+  },
   ai_context_analyzing: {
     zh: `AI正在分析视频内容...`,
     en: `AI is analyzing video content...`,
@@ -6036,13 +6142,14 @@ export const I18N = {
     ru: "Уровень журнала консоли",
   },
   goto_custom_api_example: {
-    zh: `点击查看【自定义接口示例】`,
-    en: `Click to view [Custom Interface Example]`,
-    zh_TW: `點選檢視【自訂介面範例】`,
-    ja: `【カスタムインターフェースの例】を見る`,
-    ko: `[사용자 지정 인터페이스 예시] 보기`,
-    tr: `[Özel Arayüz Örneği]'ni Görüntülemek İçin Tıklayın`,
-    vi: "Nhấp để xem [Ví dụ Giao diện Tùy chỉnh]",
+    zh: `点击查看【插件开发指南】`,
+    en: `Click to view [Plugin Development Guide]`,
+    zh_TW: `點選檢視【外掛開發指南】`,
+    ja: `【プラグイン開発ガイド】を見る`,
+    ko: `[플러그인 개발 가이드] 보기`,
+    tr: `[Eklenti Geliştirme Kılavuzu]'nu Görüntülemek İçin Tıklayın`,
+    vi: "Nhấp để xem [Hướng dẫn phát triển Plugin]",
+    ru: "Открыть [Руководство по разработке плагинов]",
   },
   split_paragraph: {
     zh: `切分长段落`,
@@ -6124,6 +6231,15 @@ export const I18N = {
     ko: `번역 후 하이라이트`,
     tr: `Çeviriden Sonra Vurgula`,
     vi: "Tô sáng sau khi dịch",
+  },
+  highlight_both: {
+    zh: "原文译文均高亮",
+    en: "Highlight in original and translation",
+    zh_TW: "原文和譯文皆醒目標示",
+    ja: "原文と訳文の両方をハイライト",
+    ko: "원문과 번역문 모두 강조 표시",
+    tr: "Orijinalde ve çeviride vurgula",
+    vi: "Tô sáng cả văn bản gốc và bản dịch",
   },
   pagescroll_root_margin: {
     zh: `滚动加载提前触发 (0-10000px)`,
@@ -6232,6 +6348,15 @@ export const I18N = {
     ko: `원본 언어와 대상 언어가 동일한 경우, 자막은 처리되지 않습니다`,
     tr: `Kaynak Dil Hedef Dil İle Aynı`,
     vi: "Ngôn ngữ nguồn giống ngôn ngữ đích, phụ đề sẽ không được xử lý",
+  },
+  subtitle_to_lang2_helper: {
+    zh: `当视频字幕语言与主目标语言相同时，自动切换为此语言`,
+    en: `Automatically switch to this language when the video's caption language matches the primary target language`,
+    zh_TW: `當影片字幕語言與主目標語言相同時，自動切換為此語言`,
+    ja: `動画の字幕言語が主対象言語と同じ場合、自動的にこの言語に切り替えます`,
+    ko: `동영상 자막 언어가 기본 대상 언어와 같을 때 자동으로 이 언어로 전환합니다`,
+    tr: `Videonun altyazı dili birincil hedef dille eşleştiğinde otomatik olarak bu dile geç`,
+    vi: "Tự động chuyển sang ngôn ngữ này khi ngôn ngữ phụ đề video trùng với ngôn ngữ đích chính",
   },
   plain_text_translate: {
     zh: `纯文本翻译`,
@@ -6611,6 +6736,56 @@ export const I18N = {
     tr: `Kapat`,
     vi: "Đóng",
   },
+  clear_legacy_hooks: {
+    zh: `清理旧 Hook 并保存`,
+    en: `Clear legacy hooks & save`,
+    zh_TW: `清理舊 Hook 並儲存`,
+    ja: `旧 Hook を削除して保存`,
+    ko: `기존 Hook 삭제 후 저장`,
+    tr: `Eski Hook'ları temizle ve kaydet`,
+    vi: "Xóa Hook cũ và lưu",
+    ru: `Очистить устаревшие Hook и сохранить`,
+  },
+  legacy_rule_hooks_disabled_notice: {
+    zh: `该规则仍包含已停用的自定义脚本 Hook（transStartHook）。为防止误发至非预期服务，系统已暂停该规则翻译，请核对翻译服务并清理旧 Hook。`,
+    en: `This rule still contains a deprecated custom script hook (transStartHook). Translation is paused for this rule to prevent unintended requests. Please verify your translation service and clear the legacy hooks.`,
+    zh_TW: `此規則仍包含已停用的自訂腳本 Hook（transStartHook）。為防止誤發至非預期服務，系統已暫停此規則翻譯，請核對翻譯服務並清理舊 Hook。`,
+    ja: `このルールには廃止されたカスタムスクリプト Hook（transStartHook）が残っています。意図しないサービスへの送信を防ぐため翻訳を一時停止しています。翻訳サービスを確認し、旧 Hook を削除してください。`,
+    ko: `이 규칙에 더 이상 지원되지 않는 사용자 지정 스크립트 Hook(transStartHook)이 남아 있습니다. 의도치 않은 서비스로의 요청을 방지하기 위해 번역이 일시 중지되었습니다. 번역 서비스를 확인하고 기존 Hook을 삭제해 주세요.`,
+    tr: `Bu kuralda kullanımdan kaldırılmış özel komut dosyası Hook'u (transStartHook) bulunuyor. İstenmeyen istekleri önlemek için bu kuralın çevirisi duraklatıldı. Lütfen çeviri hizmetini doğrulayıp eski Hook'ları temizleyin.`,
+    vi: "Quy tắc này vẫn còn chứa Hook tập lệnh tùy chỉnh đã ngừng hỗ trợ (transStartHook). Bản dịch đã tạm dừng để tránh gửi nhầm dịch vụ. Vui lòng kiểm tra dịch vụ dịch và xóa Hook cũ.",
+    ru: `Это правило все еще содержит устаревший скриптовый Hook (transStartHook). Перевод приостановлен, чтобы избежать отправки запросов в нежелательный сервис. Проверьте сервис перевода и очистите устаревшие Hook.`,
+  },
+  legacy_api_hooks_disabled_notice: {
+    zh: `该接口仍包含已停用的 reqHook / resHook 脚本配置。系统已暂停调用该接口，请清理旧 Hook 后重试，或改用声明式接口插件。`,
+    en: `This service still contains deprecated reqHook / resHook scripts. Requests to this service are paused. Please clear the legacy hooks and retry, or switch to a declarative provider plugin.`,
+    zh_TW: `此介面仍包含已停用的 reqHook / resHook 腳本設定。系統已暫停呼叫此介面，請清理舊 Hook 後重試，或改用宣告式介面外掛。`,
+    ja: `このサービスには廃止された reqHook / resHook スクリプト設定が残っています。呼び出しを一時停止しているため、旧 Hook を削除して再試行するか、宣言型プロバイダープラグインをご利用ください。`,
+    ko: `이 서비스에 더 이상 지원되지 않는 reqHook / resHook 스크립트 설정이 남아 있습니다. 호출이 일시 중지되었으니 기존 Hook을 삭제한 후 다시 시도하거나 선언형 프로바이더 플러그인을 사용해 주세요.`,
+    tr: `Bu hizmette kullanımdan kaldırılmış reqHook / resHook komut dosyaları bulunuyor. İstekler duraklatıldı; lütfen eski Hook'ları temizleyip yeniden deneyin veya bildirimsel sağlayıcı eklentisi kullanın.`,
+    vi: "Dịch vụ này vẫn còn cấu hình tập lệnh reqHook / resHook đã ngừng hỗ trợ. Yêu cầu đã tạm dừng, vui lòng xóa Hook cũ rồi thử lại hoặc chuyển sang plugin khai báo.",
+    ru: `Этот сервис все еще содержит устаревшие скрипты reqHook / resHook. Запросы приостановлены. Очистите устаревшие Hook и повторите попытку или используйте декларативный плагин.`,
+  },
+  legacy_rule_hooks_ignored_notice: {
+    zh: `该规则仍包含已停用的自定义脚本 Hook（transEndHook / injectJs）。运行时已忽略这些旧脚本（不影响当前翻译），建议点击右侧按钮清理。`,
+    en: `This rule still contains deprecated custom script hooks (transEndHook / injectJs). They are ignored at runtime and do not block translation. Clearing them is recommended.`,
+    zh_TW: `此規則仍包含已停用的自訂腳本 Hook（transEndHook / injectJs）。執行時已忽略這些舊腳本（不影響目前翻譯），建議點擊右側按鈕清理。`,
+    ja: `このルールには廃止されたカスタムスクリプト Hook（transEndHook / injectJs）が残っています。実行時は無視され翻訳には影響しませんが、削除することをおすすめします。`,
+    ko: `이 규칙에 더 이상 지원되지 않는 사용자 지정 스크립트 Hook(transEndHook / injectJs)이 남아 있습니다. 실행 시 무시되며 번역은 정상 동작하지만 삭제하는 것을 권장합니다.`,
+    tr: `Bu kuralda kullanımdan kaldırılmış özel komut dosyası Hook'ları (transEndHook / injectJs) bulunuyor. Çalışma zamanında yok sayılır ve çeviriyi engellemez; temizlemeniz önerilir.`,
+    vi: "Quy tắc này vẫn còn chứa Hook tập lệnh tùy chỉnh đã ngừng hỗ trợ (transEndHook / injectJs). Chúng bị bỏ qua khi chạy và không chặn bản dịch; bạn nên xóa bỏ.",
+    ru: `Это правило все еще содержит устаревшие скриптовые Hook (transEndHook / injectJs). Они игнорируются при выполнении и не блокируют перевод, но их рекомендуется очистить.`,
+  },
+  plugin_legacy_script_update_required: {
+    zh: `需更新插件`,
+    en: `Update plugin required`,
+    zh_TW: `需更新外掛`,
+    ja: `プラグイン更新が必要`,
+    ko: `플러그인 업데이트 필요`,
+    tr: `Eklenti güncellemesi gerekli`,
+    vi: "Cần cập nhật plugin",
+    ru: `Требуется обновить плагин`,
+  },
 };
 
 // Merge Russian translations after registering all labels, including M3 settings.
@@ -6619,11 +6794,19 @@ Object.keys(I18N).forEach((key) => {
   I18N[key].ru = RU_I18N[key] ?? I18N[key].ru ?? I18N[key].en;
 });
 
+// Merge Arabic translations the same way. Keys without an Arabic string fall back to English.
+Object.keys(I18N).forEach((key) => {
+  I18N[key].ar = AR_I18N[key] ?? I18N[key].ar ?? I18N[key].en;
+});
+
 export function registerI18n(dict) {
   if (!dict) return;
   for (const [key, val] of Object.entries(dict)) {
     if (val && !val.ru) {
       val.ru = RU_I18N[key] ?? val.en;
+    }
+    if (val && !val.ar) {
+      val.ar = AR_I18N[key] ?? val.en;
     }
   }
   Object.assign(I18N, dict);

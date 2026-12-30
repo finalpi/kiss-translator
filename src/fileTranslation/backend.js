@@ -1,3 +1,5 @@
+import { invokeImageProvider } from "./imageProvider";
+import { buildImageParseInput, mapImageResult } from "./imageParsing";
 import {
   readTableDirectory,
   resolveTerminology,
@@ -13,13 +15,16 @@ import {
 import browser from "webextension-polyfill";
 import { DEFAULT_FILE_TRANSLATE_SETTING } from "../config/setting";
 import { STOKEY_SETTING } from "../config/storage";
+import { resolveIconColorHex } from "../styles/m3";
+import { resolveIconStyle } from "../styles/iconStyleStore";
 import {
   getAllPrompts,
-  resolveVlmPrompt,
   resolveApiPromptSettings,
+  resolveVlmPromptDefinition,
 } from "../config/prompt";
 import { providerCacheSignature } from "../providers/cache";
 import { prepareImage } from "../localAi/core/inputLimits";
+import { imageDecodePlan } from "./imageDimensions";
 import {
   getSettingWithDefault,
   normalizeStoredSetting,
@@ -27,15 +32,7 @@ import {
 } from "../libs/storage";
 import { executeFileTranslation } from "../libs/fileTranslationService";
 import { isApiAvailableFor } from "../config/serviceSelection";
-import { ALL_OCR_MODELS } from "../localAi/fileOperations";
-import { runtimeHost } from "../localAi/runtime/runtimeHostAdapter";
-import { cachedFileResult } from "./resultCache";
 import { normalizeSettings } from "../localAi/core/settings";
-import { CATALOG, DOC_MODEL_ID } from "../localAi/core/catalog";
-import { hasCompleteCoordinates } from "./recognition";
-import { createNativeRegistry } from "../builtin-plugins/runtime";
-import { createAssetStore } from "../providers/transport";
-import { invokeBackgroundPlugin } from "../providers/backgroundInvocation";
 import {
   FILE_CHANNEL,
   FILE_PROTOCOL,
@@ -145,7 +142,9 @@ export function validateScenePatch(kind, patch) {
   return patch;
 }
 
-async function modelRecords(setting, signal) {
+async function modelRecords(signal) {
+  if (process.env.REACT_APP_LITE === "true") return [];
+  const { runtimeHost } = require("../localAi/runtime/runtimeHostAdapter");
   const result = await runtimeHost.request(
     { id: crypto.randomUUID(), service: "model", method: "init", payload: {} },
     { signal }
@@ -156,83 +155,6 @@ async function modelRecords(setting, signal) {
 async function inputSettings() {
   const stored = await browser.storage.local.get("kiss-ai-settings");
   return normalizeSettings(stored["kiss-ai-settings"]);
-}
-
-// Both image scenes use the same bounded broker path. Keeping it static avoids
-// Webpack's document-based lazy chunk loader in the MV3 background worker.
-async function invokeImageProvider(
-  api,
-  capability,
-  prepared,
-  signal,
-  extra = {}
-) {
-  const assets = createAssetStore();
-  try {
-    const { cacheMode, onProgress, requireCoordinates, ...extraInput } = extra;
-    const input = {
-      ...extraInput,
-      ...(api.apiType === "LocalAI" && cacheMode && { cacheMode }),
-      image: assets.put(prepared.blob),
-      imageSize: prepared.size,
-    };
-    return await cachedFileResult({
-      api,
-      capability,
-      policy: await inputSettings(),
-      cacheMode,
-      signal,
-      onProgress,
-      validate: (result) => {
-        if (capability === "analyzeLayout") return;
-        if (!result.text?.trim())
-          throw fileError("INVALID_RESPONSE", "识别返回空结果");
-        if (
-          (requireCoordinates ||
-            supportedApiFeature(api, capability)?.coordinates) &&
-          !hasCompleteCoordinates(result.items || [])
-        )
-          throw fileError(
-            "INVALID_RESPONSE",
-            "识别服务未返回完整有效的文字坐标"
-          );
-      },
-      input: { ...extraInput, image: prepared.blob, imageSize: prepared.size },
-      run: async () => {
-        const call =
-          api.provider && api.provider.implementation?.kind !== "native"
-            ? invokeBackgroundPlugin(api, capability, input, { signal, assets })
-            : createNativeRegistry(() => api, { assets }).invoke(
-                api.apiSlug,
-                capability,
-                input,
-                { signal }
-              );
-        const events = (async () => {
-          const iterator = call.events[Symbol.asyncIterator]();
-          for (;;) {
-            const next = await iterator.next();
-            if (next.done) break;
-            const status = next.value.message;
-            if (status === "CACHE_HIT" || status === "INFERENCE_START")
-              onProgress?.({
-                type: status === "CACHE_HIT" ? "cache-hit" : "inference",
-              });
-          }
-        })();
-        events.catch(() => {});
-        try {
-          const result = await call.result;
-          await events;
-          return result;
-        } finally {
-          call.cancel();
-        }
-      },
-    });
-  } finally {
-    assets.clear();
-  }
 }
 
 export async function getFileContext(signal) {
@@ -259,7 +181,7 @@ export async function getFileContext(signal) {
   let records = [],
     modelError = "";
   try {
-    records = await modelRecords(setting, signal);
+    records = await modelRecords(signal);
   } catch (error) {
     if (signal?.aborted) throw error;
     modelError = error.message;
@@ -272,6 +194,13 @@ export async function getFileContext(signal) {
   );
   return {
     uiLang: setting.uiLang,
+    // 扩展→页面 iconColor 预接线：权威设置值经归一
+    // 后随既有 getContext 通道搭载，与 uiLang 同形；旧值/非法值已由
+    // resolveIconColorHex 回落默认档，页面侧无需二次清洗。
+    iconColor: resolveIconColorHex(setting.iconColor),
+    // 扩展→页面 iconStyle 预接线：与 iconColor 同形，随既有 getContext
+    // 通道搭载；非法值由 resolveIconStyle 回落默认档，页面侧无需二次清洗。
+    iconStyle: resolveIconStyle(setting.iconStyle),
     terminologyDirectory: await readTableDirectory(),
     terminologySignatures: Object.fromEntries(
       await Promise.all(
@@ -280,6 +209,25 @@ export async function getFileContext(signal) {
           const api =
             setting.transApis.find((api) => api.apiSlug === scene.apiSlug) ||
             {};
+          return [
+            kind,
+            await sha256((await resolveTerminology(scene, api)).signature),
+          ];
+        })
+      )
+    ),
+    features: {
+      structuredImageResults: true,
+      localAi: process.env.REACT_APP_LITE !== "true",
+    },
+    visualSignatures: Object.fromEntries(
+      await Promise.all(
+        ["image", "pdf"].map(async (kind) => {
+          const scene = setting.fileTranslateSetting[kind] || {};
+          const api =
+            setting.transApis.find(
+              (item) => item.apiSlug === scene.recognitionService?.apiSlug
+            ) || {};
           return [
             kind,
             await sha256((await resolveTerminology(scene, api)).signature),
@@ -355,6 +303,10 @@ export async function getFileContext(signal) {
             .map((cap) => [
               cap,
               {
+                includesTranslation:
+                  supportedApiFeature(api, cap)?.includesTranslation === true,
+                includesLayout:
+                  supportedApiFeature(api, cap)?.includesLayout === true,
                 coordinates:
                   supportedApiFeature(api, cap)?.coordinates === true,
                 taskModes: supportedApiFeature(api, cap)?.taskModes || ["doc"],
@@ -376,7 +328,11 @@ export async function getFileContext(signal) {
             api.vlmPromptSlug,
             api.maxTokens,
             api.temperature,
-            promptSignature,
+            resolveVlmPromptDefinition(
+              setting.prompts,
+              api.vlmPromptSlug || "",
+              api
+            ),
             Object.fromEntries(
               (api.provider?.settings || [])
                 .filter((field) => field.type !== "password" && !field.isSecret)
@@ -386,8 +342,11 @@ export async function getFileContext(signal) {
         ),
       }))
     ),
-    prompts: getAllPrompts(setting.prompts).map((prompt) =>
-      pick(prompt, ["slug", "name", "nameKey", "category"])
+    prompts: await Promise.all(
+      getAllPrompts(setting.prompts).map(async (prompt) => ({
+        ...pick(prompt, ["slug", "name", "nameKey", "category", "protocol"]),
+        fingerprint: await sha256(JSON.stringify(prompt)),
+      }))
     ),
     styles: (setting.customStyles || []).map((style) =>
       pick(style, ["styleSlug", "styleName", "styleCode"])
@@ -399,7 +358,10 @@ export async function getFileContext(signal) {
       task: record.manifest.task,
       backend: record.manifest.backend,
     })),
-    ocrModels: ALL_OCR_MODELS,
+    ocrModels:
+      process.env.REACT_APP_LITE === "true"
+        ? []
+        : require("../localAi/fileOperations").ALL_OCR_MODELS,
     modelError,
     limits: {
       maxImageFileMB: limits.maxImageFileMB,
@@ -431,7 +393,8 @@ export async function executeFileMethod(
         const prepared = await prepareImage(
           new Blob(upload.chunks, { type: upload.type }),
           await inputSettings(),
-          signal
+          signal,
+          { validateFile: true }
         );
         const result = await invokeImageProvider(
           api,
@@ -466,6 +429,10 @@ export async function executeFileMethod(
         device: api.device || "wasm",
       };
     }
+    if (process.env.REACT_APP_LITE === "true")
+      throw fileError("SERVICE_UNAVAILABLE", "当前版本不提供本地版面分析");
+    const { CATALOG, DOC_MODEL_ID } = require("../localAi/core/catalog");
+    const { runtimeHost } = require("../localAi/runtime/runtimeHostAdapter");
     const modelId = params.modelId || DOC_MODEL_ID;
     const model = CATALOG.find(
       (m) => m.id === modelId && m.task === "doc-layout"
@@ -478,6 +445,7 @@ export async function executeFileMethod(
     uploads.delete(params.uploadId);
     clearTimeout(upload.timer);
     const file = new Blob(upload.chunks, { type: upload.type });
+    await imageDecodePlan(file);
     // This complete-result bridge needs no client state observer. Reuse the
     // shared runtime directly; never add a per-page listener or unload its model.
     return runtimeHost.request(
@@ -497,6 +465,10 @@ export async function executeFileMethod(
   }
 
   if (method === "decideDocumentStructure") {
+    if (process.env.REACT_APP_LITE === "true")
+      throw fileError("SERVICE_UNAVAILABLE", "当前版本不提供本地文档判断");
+    const { CATALOG } = require("../localAi/core/catalog");
+    const { runtimeHost } = require("../localAi/runtime/runtimeHostAdapter");
     const model = CATALOG.find(
       (m) => m.id === params.modelId && m.task === "decision"
     );
@@ -587,14 +559,7 @@ export async function executeFileMethod(
     const patch = validateScenePatch(params.kind, params.scene);
     const setting = await getSettingWithDefault();
     const scene = { ...setting.fileTranslateSetting[params.kind], ...patch };
-    const records = await modelRecords(
-      {
-        transApis: setting.transApis.filter(
-          (api) => scene.apiSlug === api.apiSlug
-        ),
-      },
-      signal
-    ).catch((error) => {
+    const records = await modelRecords(signal).catch((error) => {
       if (signal?.aborted || error?.name === "AbortError") throw error;
       return [];
     });
@@ -644,7 +609,7 @@ export async function executeFileMethod(
       coordinates: params.requireCoordinates === true,
     };
     const records =
-      api?.apiType === "LocalAI" ? await modelRecords(setting, signal) : [];
+      api?.apiType === "LocalAI" ? await modelRecords(signal) : [];
     if (
       !isApiAvailableFor(api, capability, {
         requirements,
@@ -669,61 +634,49 @@ export async function executeFileMethod(
     const prepared = await prepareImage(
       new Blob(upload.chunks, { type: upload.type }),
       await inputSettings(),
-      signal
+      signal,
+      { validateFile: true }
     );
-    const promptSlug =
-      params.promptSlug || (mode === "doc" ? api.vlmPromptSlug : "");
-    let prompt;
-    if (capability === "parseImage") {
-      if (promptSlug)
-        prompt = resolveVlmPrompt(setting.prompts, promptSlug, api);
-      else if (
-        api.apiType !== "LocalAI" &&
-        (!api.provider || api.provider.implementation?.kind === "native")
-      )
-        prompt =
-          mode === "table"
-            ? "Extract the table as HTML. Preserve all cell contents and spans. Do not translate or explain."
-            : mode === "formula"
-              ? "Extract the formula as LaTeX. Do not translate or explain."
-              : resolveVlmPrompt(setting.prompts, "");
-    }
-    const result = await invokeImageProvider(
+    if (params.kind !== undefined && !["image", "pdf"].includes(params.kind))
+      throw fileError("INVALID_INPUT", "Invalid image scene.");
+    const scene = params.kind
+      ? {
+          ...DEFAULT_FILE_TRANSLATE_SETTING[params.kind],
+          ...setting.fileTranslateSetting?.[params.kind],
+        }
+      : undefined;
+    if (
+      !params.kind &&
+      mode === "doc" &&
+      capability === "parseImage" &&
+      resolveVlmPromptDefinition(
+        setting.prompts,
+        params.promptSlug || api.vlmPromptSlug || "",
+        api
+      )?.protocol === "image-json"
+    )
+      throw fileError(
+        "INVALID_INPUT",
+        "请刷新文件翻译页面后使用结构化视觉解析"
+      );
+    const parseInput = await buildImageParseInput({
       api,
       capability,
-      prepared,
-      signal,
-      {
-        mode,
-        requireCoordinates: params.requireCoordinates,
-        cacheMode: params.cacheMode,
-        onProgress,
-        ...(prompt && { prompt }),
-      }
-    );
-    if (!result.text?.trim())
-      throw fileError("INVALID_RESPONSE", "识别返回空结果");
-    if (
-      (params.requireCoordinates ||
-        supportedApiFeature(api, capability)?.coordinates) &&
-      !hasCompleteCoordinates(result.items || [])
-    )
-      throw fileError("INVALID_RESPONSE", "识别服务未返回完整有效的文字坐标");
-    const sx = prepared.original.width / prepared.size.width;
-    const sy = prepared.original.height / prepared.size.height;
+      setting,
+      promptSlug: params.promptSlug,
+      scene,
+      mode,
+    });
+    const raw = await invokeImageProvider(api, capability, prepared, signal, {
+      ...parseInput,
+      mode,
+      requireCoordinates: params.requireCoordinates,
+      cacheMode: params.cacheMode,
+      onProgress,
+    });
+    const result = mapImageResult(raw, prepared, parseInput);
     return {
       ...result,
-      items: (result.items?.length
-        ? result.items
-        : result.text
-            .split(/\r?\n/)
-            .filter(Boolean)
-            .map((text) => ({ text, poly: null }))
-      ).map((item) => ({
-        ...item,
-        poly: item.poly?.map(([x, y]) => [x * sx, y * sy]) || null,
-      })),
-      imageSize: prepared.original,
       serviceId: api.apiSlug,
       capability,
       inputAdjustments: [
@@ -778,7 +731,10 @@ export function attachFileSession(port, execute = executeFileMethod) {
     if (area === "local" && ready) send({ type: "contextChanged", sessionId });
   };
   let modelChannel;
-  if (typeof BroadcastChannel !== "undefined") {
+  if (
+    process.env.REACT_APP_LITE !== "true" &&
+    typeof BroadcastChannel !== "undefined"
+  ) {
     modelChannel = new BroadcastChannel("kiss-ai-runtime-rpc");
     modelChannel.onmessage = ({ data }) => {
       if (ready && ["model-broadcast", "service-state"].includes(data?.kind))
@@ -817,7 +773,9 @@ export function attachFileSession(port, execute = executeFileMethod) {
               "ocr",
               "settings",
               "doc",
-              "doc-decision",
+              ...(process.env.REACT_APP_LITE !== "true"
+                ? ["doc-decision"]
+                : []),
             ],
             imageChunkBytes: IMAGE_CHUNK_BYTES,
           },

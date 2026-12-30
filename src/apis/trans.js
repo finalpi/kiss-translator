@@ -22,10 +22,6 @@ import {
   INPUT_PLACE_FROM,
   INPUT_PLACE_TO,
   INPUT_PLACE_TEXT,
-  defaultSystemPrompt,
-  defaultSubtitlePrompt,
-  defaultNobatchPrompt,
-  defaultNobatchUserPrompt,
   INPUT_PLACE_TONE,
   INPUT_PLACE_TITLE,
   INPUT_PLACE_DESCRIPTION,
@@ -33,8 +29,6 @@ import {
   INPUT_PLACE_FROM_LANG,
   INPUT_PLACE_GLOSSARY,
   INPUT_PLACE_SEGMENTS,
-  defaultSystemPromptXml,
-  defaultSystemPromptLines,
   INPUT_PLACE_SUMMARY,
   INPUT_PLACE_CONTEXT,
   isGeminiInteractionsUrl,
@@ -49,13 +43,7 @@ import { isExt } from "../libs/client";
 import { isBg } from "../libs/browser";
 
 import {
-  callLegacyRequestHook,
-  callLegacyResponseHook,
-} from "../providers/legacyHooks";
-
-import {
   parseJsonObj,
-  extractJson,
   stripMarkdownCodeBlock,
   parseAITerms,
 } from "../libs/utils";
@@ -90,11 +78,48 @@ import {
 } from "../providers/sdk/template";
 
 import { selectNativeEndpoint } from "../builtin-plugins/credentials";
+import { hasCustomLegacyApiHooks } from "./legacyHooksCheck";
 
 /**
  * 依据配置参数和当前页面元数据生成大模型 Prompt 系统指示。
  */
-const genSystemPrompt = (args) => renderPrompt(args.systemPrompt, args);
+export function compactUserMsgForHistory(userMsg, docInfo) {
+  if (!userMsg || !docInfo) return userMsg;
+  const stripText = (text) => {
+    if (typeof text !== "string" || !text) return text;
+    let next = text;
+    for (const [label, val] of [
+      ["Summary", docInfo.summary],
+      ["Description", docInfo.description],
+      ["Title", docInfo.title],
+    ]) {
+      const trimmed = typeof val === "string" ? val.trim() : "";
+      if (!trimmed) continue;
+      const prefixed = `${label}: ${trimmed}`;
+      if (next.includes(prefixed)) {
+        next = next.split(prefixed).join("");
+      }
+    }
+    next = next.replace(/\n{3,}/g, "\n\n").trim();
+    return next || text;
+  };
+  if (typeof userMsg.content === "string") {
+    return { ...userMsg, content: stripText(userMsg.content) };
+  }
+  if (Array.isArray(userMsg.parts)) {
+    return {
+      ...userMsg,
+      parts: userMsg.parts.map((part) =>
+        typeof part?.text === "string"
+          ? { ...part, text: stripText(part.text) }
+          : part
+      ),
+    };
+  }
+  return userMsg;
+}
+
+const genSystemPrompt = (args) => renderPrompt(args.systemPrompt, args, true);
 
 // 构建 Hy-MT 官方范式的术语与语气前置约束块
 const buildHyMtGlossaryBlock = (glossary) => {
@@ -136,7 +161,7 @@ const buildContextBlock = (context) => {
   return c ? `Context: ${c}` : "";
 };
 
-// 系统与用户模板共享字段值；用户模板保留独立成行占位符的块级展开。
+// 系统与用户模板共享同一渲染规则：独立成行的占位符做块级展开，行内占位符只替换为字段值。
 const renderPrompt = (
   template,
   {
@@ -219,9 +244,21 @@ const genUserPrompt = (args) =>
 export const buildSubtitleSystemPrompt = (args) =>
   renderPrompt(args.subtitlePrompt, args);
 
-// 字幕用户消息保持为纯 JSON，避免只读上下文污染模型的边界编号。
-const buildSubtitleUserPrompt = ({ formattedEvents }) =>
-  JSON.stringify(formattedEvents);
+// 字幕用户消息默认保持纯 JSON；若提供紧邻前一块的少量双语参考，则以只读前文形式附在前面以维持跨块翻译连贯性。
+export const buildSubtitleUserPrompt = ({ formattedEvents, previousCues }) => {
+  const payload = JSON.stringify(formattedEvents);
+  const refs = (Array.isArray(previousCues) ? previousCues : [])
+    .filter((cue) => cue?.text?.trim())
+    .slice(-5);
+  if (!refs.length) return payload;
+  const refLines = refs.map((cue) => {
+    const src = cue.text.trim();
+    const tr =
+      typeof cue.translation === "string" ? cue.translation.trim() : "";
+    return tr ? `- ${src} => ${tr}` : `- ${src}`;
+  });
+  return `Previous translated subtitles (reference only for continuity; DO NOT repeat, translate, or include in groups):\n${refLines.join("\n")}\n\nCurrent input JSON array:\n${payload}`;
+};
 
 /**
  * 强健的大模型翻译结果解析器 (AI Response Robust Parser)。
@@ -236,7 +273,8 @@ const parseAIRes = (
   raw,
   useBatchFetch = true,
   batchProtocol = "",
-  textFormat = "text"
+  textFormat = "text",
+  expectedCount = 0
 ) => {
   if (!raw) {
     return [];
@@ -260,6 +298,8 @@ const parseAIRes = (
   // 清洗自定义标签后导致非流式路径拿不到 <t> 译文。
   const structuredSegments = parseCompleteTranslationSegments(content, {
     decodeText,
+    protocol: batchProtocol,
+    expectedCount,
   });
   if (structuredSegments.length > 0) {
     return structuredSegments;
@@ -529,7 +569,12 @@ const genInit = ({
  * @param {*}
  * @returns
  */
-export const genTransReq = async ({ reqHook, renderedPrompts, ...args }) => {
+export const genTransReq = async ({ renderedPrompts, ...args }) => {
+  if (
+    process.env.REACT_APP_LITE === "true" &&
+    args.apiType === OPT_TRANS_LOCALAI
+  )
+    throw new Error("Local AI is unavailable in the Lite edition.");
   if (!args.events && args.vlmPrompt === undefined && !renderedPrompts)
     args = resolveEmptyApiPrompts(args);
   Object.assign(args, selectNativeEndpoint(args));
@@ -602,6 +647,7 @@ export const genTransReq = async ({ reqHook, renderedPrompts, ...args }) => {
           formattedEvents: usesIndexSubtitleInput(subtitlePrompt)
             ? formatIndexSubtitleEvents(events, subtitlePrompt)
             : events,
+          previousCues: args.previousCues,
         })
       : genUserPrompt({
           nobatchUserPrompt,
@@ -680,41 +726,26 @@ export const genTransReq = async ({ reqHook, renderedPrompts, ...args }) => {
     headers["x-opencode-session"] = getOpenCodeSessionId({ apiSlug, url });
   }
 
-  // 执行 request hook
-  if (apiType !== OPT_TRANS_LOCALAI && reqHook?.trim() && !events) {
-    let hookResult;
-    try {
-      const req = {
-        url,
-        body,
-        headers,
-        userMsg,
-        method,
-      };
-      hookResult = await callLegacyRequestHook(
-        reqHook,
-        {
-          ...args,
-          defaultSystemPrompt,
-          defaultSystemPromptXml,
-          defaultSystemPromptLines,
-          defaultSubtitlePrompt,
-          defaultNobatchPrompt,
-          defaultNobatchUserPrompt,
-          req,
-        },
-        req
-      );
-    } catch (err) {
-      logger.child("translation").info("run req hook", err);
-      throw new Error(`Request hook error: ${err.message}`);
-    }
-    if (hookResult && hookResult.url) {
-      return finalizeRequest(hookResult);
-    }
+  // 依据 Chrome MV3 合规要求，已停用 reqHook / resHook 动态脚本执行；
+  // 忽略旧版内置的纯日志示例模板，仅对用户实际修改过的旧 Hook 阻断请求避免误发。
+  if (hasCustomLegacyApiHooks(args)) {
+    const err = new Error(
+      "LEGACY_HOOK_UNSUPPORTED: Custom API reqHook/resHook scripts are no longer supported. Please clear them in API settings."
+    );
+    err.code = "LEGACY_HOOK_UNSUPPORTED";
+    throw err;
   }
-
-  return finalizeRequest({ url, body, headers, userMsg, method });
+  const historyUserMsg = compactUserMsgForHistory(
+    userMsg,
+    externalDocInfo || args.docInfo
+  );
+  return finalizeRequest({
+    url,
+    body,
+    headers,
+    userMsg: historyUserMsg,
+    method,
+  });
 };
 
 /**
@@ -732,7 +763,6 @@ export const parseTransRes = async (
     fromLang,
     toLang,
     langMap,
-    resHook,
     // thinkIgnore,
     history,
     userMsg,
@@ -742,36 +772,7 @@ export const parseTransRes = async (
     textFormat = "text",
   }
 ) => {
-  // 执行 response hook
-  if (apiType !== OPT_TRANS_LOCALAI && resHook?.trim()) {
-    try {
-      const hookResult = await callLegacyResponseHook(resHook, {
-        apiType,
-        userMsg,
-        res,
-        texts,
-        from,
-        to,
-        fromLang,
-        toLang,
-        langMap,
-        extractJson,
-        parseAIRes,
-      });
-      if (hookResult && Array.isArray(hookResult.translations)) {
-        if (history && userMsg && hookResult.modelMsg) {
-          history.add(userMsg, hookResult.modelMsg);
-        }
-        return hookResult.translations;
-      } else if (Array.isArray(hookResult)) {
-        return hookResult;
-      }
-    } catch (err) {
-      logger.child("translation").info("run res hook", err);
-      throw new Error(`Response hook error: ${err.message}`);
-    }
-  }
-
+  // 依据 Chrome MV3 合规要求，已移除旧版 resHook 动态脚本执行。
   const parser = nativeResponseParsers[apiType];
   if (parser) {
     const result = parser(
@@ -1372,7 +1373,9 @@ async function* handleTranslateStreamInternal(
               results[id] = translation;
               yield { id, result: translation };
             }
-          } else {
+          }
+
+          if (formatDetected && !isJsonFormat) {
             for (const { id, translation } of parseStreamingSegments(
               fullContent,
               processedIds
@@ -1404,7 +1407,8 @@ async function* handleTranslateStreamInternal(
       fullContent,
       useBatchFetch,
       batchProtocol,
-      textFormat
+      textFormat,
+      texts.length
     );
     for (let i = 0; i < parsed.length; i++) {
       const item = parsed[i];
@@ -1505,12 +1509,96 @@ export const handleSubtitle = async (options) => {
   }
 };
 
+const NON_FALLBACK_SUBTITLE_HTTP_STATUSES = new Set([
+  400, 401, 402, 403, 404, 422,
+]);
+const NON_FALLBACK_SUBTITLE_ERROR_CODES = new Set([
+  "CAPABILITY_DISABLED",
+  "SECRET_UNAVAILABLE",
+  "NETWORK_DENIED",
+  "INVALID_CONFIG",
+  "INVALID_REQUEST",
+  "INVALID_INPUT",
+  "TASK_UNSUPPORTED",
+  "RESOURCE_BUDGET_EXCEEDED",
+  "REQUEST_CANCELLED",
+  "BAD_REQUEST",
+  "UNAUTHORIZED",
+  "PAYMENT_REQUIRED",
+  "FORBIDDEN",
+  "NOT_FOUND",
+  "INVALID_API_KEY",
+  "INSUFFICIENT_QUOTA",
+]);
+
+function extractSubtitleHttpStatus(err) {
+  const candidates = [
+    err?.status,
+    err?.statusCode,
+    err?.response?.status,
+    err?.cause?.status,
+  ];
+  for (const value of candidates) {
+    const code = Number(value);
+    if (Number.isInteger(code) && code >= 100 && code < 600) {
+      return code;
+    }
+  }
+  const message = String(err?.message || "").trim();
+  if (message.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(message);
+      const code = Number(parsed?.status ?? parsed?.statusCode);
+      if (Number.isInteger(code) && code >= 100 && code < 600) {
+        return code;
+      }
+    } catch {
+      // ignore non-JSON messages
+    }
+  }
+  const match = message.match(
+    /\b(?:http|status(?:\s+code)?)["']?\s*[:\s]+(400|401|402|403|404|422)\b/i
+  );
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * 判断字幕流式请求失败后是否应回退到非流式请求。
+ * 取消、超时、确定性客户端/鉴权错误不应在同一次调用内隐式回退非流式，
+ * 应直接上抛给 aiSegment 统一决策重试或规则降级，避免超时等待翻倍或重复请求 401/403。
+ */
+function shouldFallbackSubtitleStreamToNonStream(err, signal) {
+  if (signal?.aborted) return false;
+  if (!err) return true;
+  if (err.name === "AbortError" || err.name === "TimeoutError") {
+    return false;
+  }
+  const code = String(err.code || "").toUpperCase();
+  if (code.includes("TIMEOUT") || NON_FALLBACK_SUBTITLE_ERROR_CODES.has(code)) {
+    return false;
+  }
+  const status = extractSubtitleHttpStatus(err);
+  if (status !== null && NON_FALLBACK_SUBTITLE_HTTP_STATUSES.has(status)) {
+    return false;
+  }
+  const message = String(err.message || "");
+  if (
+    /timeout|timed out|超时|task pool was cleared|invalid\s+api\s*key|unauthorized|insufficient[_\s]+(quota|balance|credit)/i.test(
+      message
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export const handleNativeSubtitle = async ({
   events,
   from,
   to,
   apiSetting,
   docInfo,
+  previousCues,
   onSubtitleChunk,
   signal,
 }) => {
@@ -1546,9 +1634,11 @@ export const handleNativeSubtitle = async ({
     fromLang: from,
     toLang: to,
     docInfo,
+    ...(previousCues?.length && { previousCues }),
   });
 
   if (enableStream) {
+    let emittedChunkCount = 0;
     try {
       const subtitles = await handleSubtitleStreamInternal(input, init, {
         events,
@@ -1557,14 +1647,23 @@ export const handleNativeSubtitle = async ({
         fetchLimit,
         httpTimeout,
         fromLang: from,
-        onSubtitleChunk,
+        onSubtitleChunk: (payload) => {
+          if (payload?.subtitles?.length) {
+            emittedChunkCount += 1;
+          }
+          onSubtitleChunk(payload);
+        },
         signal,
       });
       if (subtitles?.length) {
         return subtitles;
       }
     } catch (err) {
-      if (err?.name === "AbortError") {
+      // 已吐出有效分片或命中取消/超时/确定性客户端错误时直接上抛，交给上层 aiSegment 处理。
+      if (
+        emittedChunkCount > 0 ||
+        !shouldFallbackSubtitleStreamToNonStream(err, signal)
+      ) {
         throw err;
       }
       logger
@@ -1585,6 +1684,7 @@ export const handleNativeSubtitle = async ({
   const res = await fetchData(input, init, {
     useCache: false,
     usePool: true,
+    maxRetries: 0,
     fetchInterval,
     fetchLimit,
     httpTimeout,
@@ -1656,6 +1756,7 @@ async function handleSubtitleStreamInternal(
   for await (const rawData of fetchStream(input, init, {
     useCache: false,
     usePool: true,
+    maxRetries: 0,
     fetchInterval,
     fetchLimit,
     httpTimeout,
@@ -1711,7 +1812,11 @@ export const handleSummarize = async (options) => {
         description: options.description || "",
       },
     },
-    { signal: options.signal, nativeOptions: options }
+    {
+      signal: options.signal,
+      onText: options.onStreamChunk,
+      nativeOptions: options,
+    }
   );
 };
 
@@ -1724,6 +1829,8 @@ export const handleNativeSummarize = async ({
   to = "zh-CN",
   signal,
   cacheMode,
+  onStreamChunk,
+  shouldFallbackOnStreamError,
 }) => {
   if (
     apiSetting.provider &&
@@ -1741,10 +1848,11 @@ export const handleNativeSummarize = async ({
         context: [title, description].filter(Boolean).join("\n"),
         document: { title: title || "", description: description || "" },
       },
-      { signal }
+      { signal, onText: onStreamChunk }
     );
   }
-  const { apiType, fetchInterval, fetchLimit, httpTimeout } = apiSetting;
+  const { apiType, fetchInterval, fetchLimit, httpTimeout, useStream } =
+    apiSetting;
 
   // 1. Chrome 内置 AI (Summarizer API)
   if (apiType === OPT_TRANS_BUILTINAI) {
@@ -1784,7 +1892,7 @@ export const handleNativeSummarize = async ({
   assertPromptMessages(systemPrompt, userPrompt);
 
   // 2. 本地大模型 (LocalAI)
-  if (apiType === OPT_TRANS_LOCALAI) {
+  if (process.env.REACT_APP_LITE !== "true" && apiType === OPT_TRANS_LOCALAI) {
     const messages = compactMessages([
       ...buildSystemRoleMessages(systemPrompt),
       { role: "user", content: userPrompt },
@@ -1812,17 +1920,92 @@ export const handleNativeSummarize = async ({
             : {}),
         },
       });
-      if (typeof response === "string") return response.trim();
-      return (response?.text || "").trim();
+      if (!response || typeof response !== "object" || response.ok !== true) {
+        const error = new Error(
+          typeof response?.message === "string"
+            ? response.message
+            : "Local AI inference failed"
+        );
+        if (typeof response?.code === "string") error.code = response.code;
+        throw error;
+      }
+      const result = response.result;
+      if (typeof result === "string") return result.trim();
+      return (result?.text || "").trim();
     } finally {
       signal?.removeEventListener("abort", cancel);
     }
   }
 
   // 3. 网络大模型与自定义接口
+  const def = getBuiltinServiceDefinition(apiType);
+  const enableStream = Boolean(
+    onStreamChunk &&
+      useStream !== false &&
+      (def?.capabilities?.summarize?.outputModes?.includes("stream") ||
+        def?.supportsSubtitleCallbackStream)
+  );
+
+  if (enableStream) {
+    const [streamInput, streamInit] = await genTransReq({
+      ...apiSetting,
+      useStream: true,
+      texts: [""],
+      from: "auto",
+      to: to || "en",
+      fromLang: "auto",
+      toLang: to || "en",
+      useBatchFetch: false,
+      renderedPrompts: { systemPrompt, userPrompt },
+    });
+
+    let fullContent = "";
+    try {
+      for await (const rawData of fetchStream(streamInput, streamInit, {
+        useCache: false,
+        usePool: true,
+        fetchInterval,
+        fetchLimit,
+        httpTimeout,
+        signal,
+      })) {
+        if (signal?.aborted) {
+          throw new DOMException("The operation was aborted.", "AbortError");
+        }
+        try {
+          const json = JSON.parse(rawData);
+          const delta = getStreamDelta(json, apiType);
+          if (!delta) continue;
+          fullContent += delta;
+          await onStreamChunk(fullContent);
+        } catch (error) {
+          if (error?.isAIStreamTerminal || error?.isProviderStreamError) {
+            throw error;
+          }
+          // 忽略单个 SSE 数据帧解析异常，继续读取后续分片。
+        }
+      }
+      if (fullContent.trim()) {
+        return fullContent.trim();
+      }
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") {
+        throw err;
+      }
+      if (
+        typeof shouldFallbackOnStreamError === "function" &&
+        !shouldFallbackOnStreamError(fullContent, err)
+      ) {
+        throw err;
+      }
+      logger
+        .child("translation")
+        .warn("summary stream failed, fallback to non-stream", err);
+    }
+  }
+
   const [input, init] = await genTransReq({
     ...apiSetting,
-    // 字幕上下文总结需要一次性文本结果，不能继承段落翻译的流式输出设置。
     useStream: false,
     texts: [""],
     from: "auto",

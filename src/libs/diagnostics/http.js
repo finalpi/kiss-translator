@@ -5,19 +5,26 @@ import { endpoint, isSensitiveField, preview, scrub, summary } from "./privacy";
 export async function startHttpDiagnostic(url, init = {}, options = {}) {
   const policy = await diagnosticDetail?.();
   const started = Date.now();
+  const omitBody = Boolean(options.omitBody);
   const secrets = [...(options.secrets || [])];
+  // Parse URL and headers separately so a relative or invalid URL does not skip header secrets.
   try {
     const u = new URL(url);
     for (const [key, value] of u.searchParams)
       if (isSensitiveField(key)) secrets.push(value);
+  } catch {
+    /* Invalid input is reported by the request itself. */
+  }
+  try {
     const headers = new Headers(init.headers);
     for (const [key, value] of headers)
       if (isSensitiveField(key)) {
         secrets.push(value);
-        if (/^Bearer /i.test(value)) secrets.push(value.slice(7));
+        const bearer = String(value).match(/^Bearer\s+(.+)$/i);
+        if (bearer) secrets.push(bearer[1].trim());
       }
   } catch {
-    /* Invalid input is reported by the request itself. */
+    /* Invalid headers are reported by the request itself. */
   }
   let res,
     body,
@@ -37,7 +44,7 @@ export async function startHttpDiagnostic(url, init = {}, options = {}) {
   };
   if (policy?.enabled) {
     request.parameters = endpoint(url, secrets, true);
-    request.preview = preview(init.body, secrets);
+    if (!omitBody) request.preview = preview(init.body, secrets);
   }
   return {
     response(value) {
@@ -47,7 +54,7 @@ export async function startHttpDiagnostic(url, init = {}, options = {}) {
       body = value;
     },
     async errorBody(response) {
-      if (!policy?.enabled || !response.body?.getReader) return;
+      if (omitBody || !policy?.enabled || !response.body?.getReader) return;
       const reader = response.body.getReader();
       try {
         while (text.length < 8192) {
@@ -68,11 +75,11 @@ export async function startHttpDiagnostic(url, init = {}, options = {}) {
       bytes += value.byteLength;
       chunks++;
       // Retain a bounded prefix, with space to redact credentials crossing 4KiB.
-      if (policy?.enabled && text.length < 8192) {
+      if (!omitBody && policy?.enabled && text.length < 8192) {
         const remaining = 8192 - text.length;
         text += decode(value.subarray(0, remaining));
         if (value.byteLength > remaining) clipped = true;
-      } else if (policy?.enabled) clipped = true;
+      } else if (!omitBody && policy?.enabled) clipped = true;
     },
     async finish(error, completed = true) {
       if (done) return;
@@ -99,7 +106,7 @@ export async function startHttpDiagnostic(url, init = {}, options = {}) {
         const binary = /^(image|audio|video)\/|octet-stream|pdf|zip/i.test(
           response?.mimeType || ""
         );
-        if (enabled && response && !binary) {
+        if (enabled && response && !binary && !omitBody) {
           response.preview = preview(
             body === undefined ? scrub(text, secrets) : body,
             secrets
@@ -147,9 +154,19 @@ export async function startHttpDiagnostic(url, init = {}, options = {}) {
                   Number(res?.headers?.get("content-length")) ||
                   0,
               }
-            : body !== undefined
-              ? summary(body, secrets)
-              : { type: failed && !chunks ? "error" : "stream", bytes, chunks },
+            : omitBody
+              ? {
+                  type: failed ? "error" : "omitted",
+                  bytes:
+                    bytes || Number(res?.headers?.get("content-length")) || 0,
+                }
+              : body !== undefined
+                ? summary(body, secrets)
+                : {
+                    type: failed && !chunks ? "error" : "stream",
+                    bytes,
+                    chunks,
+                  },
           error,
         });
       } catch {

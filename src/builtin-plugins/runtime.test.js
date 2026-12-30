@@ -5,6 +5,13 @@ import {
 } from "../apis/trans";
 import { OPT_TRANS_OPENAI } from "../config/api";
 import { apiTranslate } from "../apis";
+import { createRealtimeStreamParser } from "../libs/stream";
+jest.mock("@streamparser/json", () =>
+  jest.requireActual("../../node_modules/@streamparser/json/dist/cjs/index.js")
+);
+const { TextDecoder, TextEncoder } = require("util");
+global.TextEncoder = global.TextEncoder || TextEncoder;
+global.TextDecoder = global.TextDecoder || TextDecoder;
 jest.mock("query-string", () => ({
   stringify: (value) => new URLSearchParams(value).toString(),
 }));
@@ -22,6 +29,39 @@ beforeEach(() =>
     yield { id: 0, result: ["甲", "en"] };
   })
 );
+
+test("native LINE streaming keeps split break tags out of emitted deltas", async () => {
+  handleTranslate.mockImplementationOnce(async function* () {
+    const parser = createRealtimeStreamParser();
+    for (const chunk of ["0 | First", "<br", ">", "<br /", ">Second"]) {
+      yield* parser.write(chunk);
+    }
+    yield { id: 0, result: ["First\n\nSecond", "en"] };
+  });
+  const registry = createNativeRegistry(() => ({
+    apiType: OPT_TRANS_OPENAI,
+    apiSlug: "line-stream",
+    useStream: true,
+    useBatchFetch: true,
+    batchProtocol: "line",
+    streamRenderMode: "realtime",
+  }));
+  const call = registry.invoke("line-stream", "translate", {
+    items: [{ id: "first", text: "First\n\nSecond" }],
+    targetLanguage: "zh-CN",
+  });
+  const events = [];
+  for await (const event of call.events) events.push(event);
+  await expect(call.result).resolves.toMatchObject({
+    items: [{ id: "first", text: "First\n\nSecond" }],
+  });
+  const deltas = events.filter((event) => event.type === "item.delta");
+  expect(deltas.every((event) => event.id === "first")).toBe(true);
+  expect(deltas.map((event) => event.text).join("")).toBe("First\n\nSecond");
+  expect(events.filter((event) => event.type === "item.complete")).toEqual([
+    expect.objectContaining({ id: "first", text: "First\n\nSecond" }),
+  ]);
+});
 
 test.each([undefined, {}, { systemPrompt: "Custom", userPrompt: "" }])(
   "native summary dispatch preserves absence versus custom prompt (%#)",
@@ -87,8 +127,8 @@ test("production native registry routes old settings without persisting or chang
     }).result
   ).resolves.toEqual({
     items: [
-      { id: "first", text: "甲" },
-      { id: "second", text: "乙" },
+      { id: "first", text: "甲", sourceLanguage: "en" },
+      { id: "second", text: "乙", sourceLanguage: "en" },
     ],
     sourceLanguage: "en",
   });
@@ -130,7 +170,7 @@ test.each(["text", "html"])(
         textFormat,
       }).result
     ).resolves.toEqual({
-      items: [{ id: "stable-id", text: "浏览器译文" }],
+      items: [{ id: "stable-id", text: "浏览器译文", sourceLanguage: "en" }],
       sourceLanguage: "en",
     });
     expect(apiTranslate).toHaveBeenLastCalledWith(
@@ -138,3 +178,64 @@ test.each(["text", "html"])(
     );
   }
 );
+
+test("native translate preserves per-item sourceLanguage in out-of-order mixed and partial batches", async () => {
+  handleTranslate.mockImplementationOnce(async function* () {
+    yield { id: 1, result: ["中文推文", "zh-CN"] };
+    yield { id: 0, result: ["17.7K次查看", "en"] };
+    yield { id: 2, result: ["无语种", ""] };
+  });
+  const registry = createNativeRegistry(() => ({
+    apiType: OPT_TRANS_OPENAI,
+    apiSlug: "mixed-batch",
+    useStream: false,
+    useBatchFetch: true,
+  }));
+  await expect(
+    registry.invoke("mixed-batch", "translate", {
+      items: [
+        { id: "0", text: "17.7KViews" },
+        { id: "1", text: "中文推文" },
+        { id: "2", text: "..." },
+      ],
+      targetLanguage: "zh-CN",
+    }).result
+  ).resolves.toEqual({
+    items: [
+      { id: "0", text: "17.7K次查看", sourceLanguage: "en" },
+      { id: "1", text: "中文推文", sourceLanguage: "zh-CN" },
+      { id: "2", text: "无语种" },
+    ],
+  });
+});
+
+test("native translate does not short-circuit page docInfo with an all-empty document", async () => {
+  const api = {
+    apiType: OPT_TRANS_OPENAI,
+    apiSlug: "docinfo-empty",
+    useStream: false,
+  };
+  const items = [
+    { id: "0", text: "Hello" },
+    { id: "1", text: "World" },
+  ];
+  const registry = createNativeRegistry(() => api);
+  await registry.invoke("docinfo-empty", "translate", {
+    items,
+    targetLanguage: "zh-CN",
+    context: "",
+    document: { title: "", description: "", summary: "", url: "" },
+  }).result;
+  expect(handleTranslate.mock.calls.at(-1)[1].docInfo).toBeUndefined();
+
+  const explicitEmptyRegistry = createNativeRegistry(() => api, {
+    nativeOptions: { docInfo: {} },
+  });
+  await explicitEmptyRegistry.invoke("docinfo-empty", "translate", {
+    items,
+    targetLanguage: "zh-CN",
+    context: "",
+    document: { title: "", description: "", summary: "", url: "" },
+  }).result;
+  expect(handleTranslate.mock.calls.at(-1)[1].docInfo).toEqual({});
+});

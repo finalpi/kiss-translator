@@ -5,6 +5,7 @@ import Apis from "./Apis";
 import { SettingsSearchContext } from "./SettingsSearchTarget";
 import {
   DEFAULT_API_LIST,
+  OPT_TRANS_APIMART,
   OPT_TRANS_BUILTINAI,
   GEMINI_INTERACTIONS_URL,
   OPT_TRANS_OPENAI,
@@ -20,8 +21,35 @@ import {
 import { fetchModelCatalog } from "../../libs/modelList";
 import { apiTranslate } from "../../apis";
 import { SettingProvider } from "../../hooks/Setting";
+import { createTheme, ThemeProvider } from "@mui/material/styles";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+function hexToRgbString(hex) {
+  if (!/^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(hex)) {
+    throw new Error(`Unsupported hex color: ${hex}`);
+  }
+  const value = hex.replace("#", "");
+  const full =
+    value.length === 3
+      ? value
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : value;
+  const num = parseInt(full, 16);
+  return `rgb(${(num >> 16) & 255}, ${(num >> 8) & 255}, ${num & 255})`;
+}
+
+test("hexToRgbString rejects inputs that are not 3- or 6-digit hex", () => {
+  for (const invalid of ["rgb(1, 2, 3)", "#11223344", "12345", "zzzzzz", ""]) {
+    expect(() => hexToRgbString(invalid)).toThrow(
+      `Unsupported hex color: ${invalid}`
+    );
+  }
+  expect(hexToRgbString("#90b2ba")).toBe("rgb(144, 178, 186)");
+  expect(hexToRgbString("#fff")).toBe("rgb(255, 255, 255)");
+});
 HTMLElement.prototype.scrollTo = jest.fn();
 const mockConfirm = jest.fn();
 const mockAlertInfo = jest.fn();
@@ -81,7 +109,7 @@ jest.mock("../../libs/modelList", () => ({
 
 jest.mock("./LocalModelSelect", () => {
   const React = require("react");
-  return function LocalModelSelect({ value, onChange }) {
+  function LocalModelSelect({ value, onChange }) {
     return React.createElement(
       "div",
       null,
@@ -92,7 +120,8 @@ jest.mock("./LocalModelSelect", () => {
         onChange: (event) => onChange(event.target.value),
       })
     );
-  };
+  }
+  return { __esModule: true, default: LocalModelSelect };
 });
 
 jest.mock("./ReusableAutocomplete", () => {
@@ -191,7 +220,7 @@ describe("service save feedback", () => {
       );
       expect(timestampSupport.disabled).toBe(true);
       expect(timestampSupport.value).toBe("supported");
-      for (const value of ["", "0", "1.5", "301"]) {
+      for (const value of ["", "0", "1.5", "601"]) {
         await act(async () =>
           Simulate.change(getInput(view.container, "asrMaxDurationSeconds"), {
             target: { value },
@@ -310,7 +339,8 @@ async function renderApis(
   api = createApi(),
   update = jest.fn(),
   prompts = [],
-  searchNavigation = {}
+  searchNavigation = {},
+  theme = null
 ) {
   mockUsePromptList.mockReturnValue({ prompts });
   let apis = Array.isArray(api) ? api : [api];
@@ -341,13 +371,18 @@ async function renderApis(
 
   configureApiMocks();
 
-  const render = () => (
-    <div className="kt-m3-root">
-      <SettingsSearchContext.Provider value={searchNavigation}>
-        <Apis />
-      </SettingsSearchContext.Provider>
-    </div>
-  );
+  const render = () => {
+    const tree = (
+      <div className="kt-m3-root">
+        <SettingsSearchContext.Provider value={searchNavigation}>
+          <Apis />
+        </SettingsSearchContext.Provider>
+      </div>
+    );
+    // theme 为空时挂载路径与既有用例逐字同构（无 Provider，走 MUI 默认主题）；
+    // 仅在需要把 primary/secondary 的 contrastText 拉开区分的用例里注入显式主题。
+    return theme ? <ThemeProvider theme={theme}>{tree}</ThemeProvider> : tree;
+  };
 
   await act(async () => {
     root.render(render());
@@ -777,8 +812,108 @@ describe("Apis ordering and master-detail layout", () => {
       Simulate.keyUp(bulkCards[1], { key: " " });
     });
     expect(bulkCards[1].getAttribute("aria-checked")).toBe("true");
+    // 契约：勾选指示与同行拖动指示同源——批量卡已无整卡持续染色，两者一律钉稳定
+    // token text.secondary（不再 inherit 已移除的选中墨色）。jsdom 对同一具名 token
+    // 返回同一 rgb，等值即"同源"盘面证据；"不得回退成 primary/secondary 墨色"由下方区分性用例证伪。
+    expect(
+      getComputedStyle(bulkCards[1].querySelector(".kt-api-list__check")).color
+    ).toBe(
+      getComputedStyle(bulkCards[1].querySelector('[draggable="true"]')).color
+    );
     expect(getInput(view.container, "apiName").value).toBe("Alpha");
     expect(mockConfirm).not.toHaveBeenCalled();
+
+    view.unmount();
+  });
+
+  test("bulk checked card drops the persistent secondary fill but keeps a visible same-source glyph", async () => {
+    // 批量勾选是 role=checkbox 多选载体，整卡 secondary
+    // 持续填充＝aria 布尔驱动的第二视觉通道，禁止；选择态只由 aria-checked＋字形
+    // 图标交换单通道承载。注入 primary/secondary 互异主题，令"回退成染色/钉墨色"
+    // 与"正确去染色"可判别。
+    const theme = createTheme({
+      palette: {
+        primary: { main: "#10b981", contrastText: "#001a0d" },
+        secondary: { main: "#b91c1c", contrastText: "#fff5f0" },
+      },
+    });
+    const view = await renderApis(
+      [
+        createApi({ apiSlug: "alpha", apiName: "Alpha", sortOrder: 0 }),
+        createApi({ apiSlug: "beta", apiName: "Beta", sortOrder: 1 }),
+      ],
+      jest.fn(),
+      [],
+      {},
+      theme
+    );
+    const bulkButton = Array.from(
+      view.container.querySelectorAll("button")
+    ).find((button) => button.textContent === "bulk_actions");
+    await act(async () => Simulate.click(bulkButton));
+    const bulkCards = Array.from(
+      view.container.querySelectorAll('.kt-api-list__card[role="checkbox"]')
+    );
+    await act(async () => {
+      Simulate.keyDown(bulkCards[1], { key: " " });
+      Simulate.keyUp(bulkCards[1], { key: " " });
+    });
+    expect(bulkCards[1].getAttribute("aria-checked")).toBe("true");
+
+    // 闸一：勾选卡不得再是 .Mui-selected 载体（结构性，独立于任何色值计算）。
+    expect(bulkCards[1].classList.contains("Mui-selected")).toBe(false);
+    // 闸二：勾选卡底色不得等于 secondary 容器填充，且与未勾选同行卡同底（无差异染色）。
+    expect(getComputedStyle(bulkCards[1]).backgroundColor).not.toBe(
+      hexToRgbString(theme.palette.secondary.main)
+    );
+    expect(getComputedStyle(bulkCards[1]).backgroundColor).toBe(
+      getComputedStyle(bulkCards[0]).backgroundColor
+    );
+    // 闸三：卡文字不得是已移除的选中墨色（secondary.contrastText）。
+    expect(getComputedStyle(bulkCards[1]).color).not.toBe(
+      hexToRgbString(theme.palette.secondary.contrastText)
+    );
+    // 字形可见性：勾选 svg 在场，颜色为具名 token（非 inherit 空串）、与拖动同源、且非选中墨色。
+    const check = bulkCards[1].querySelector(".kt-api-list__check");
+    expect(check.querySelector("svg")).not.toBeNull();
+    const checkColor = getComputedStyle(check).color;
+    const dragColor = getComputedStyle(
+      bulkCards[1].querySelector('[draggable="true"]')
+    ).color;
+    expect(checkColor).not.toBe("");
+    expect(checkColor).toBe(dragColor);
+    expect(checkColor).not.toBe(
+      hexToRgbString(theme.palette.secondary.contrastText)
+    );
+
+    view.unmount();
+  });
+
+  test("normal single-select card still retains its secondary-container fill", async () => {
+    // 契约：本修正只去"批量多选载体"的整卡染色，正常单选/aria-current 卡的
+    // secondary 容器持久填充是合法单选态，必须原样保留。回归护栏（改前改后皆绿）。
+    const theme = createTheme({
+      palette: {
+        primary: { main: "#10b981", contrastText: "#001a0d" },
+        secondary: { main: "#b91c1c", contrastText: "#fff5f0" },
+      },
+    });
+    const view = await renderApis(
+      [
+        createApi({ apiSlug: "alpha", apiName: "Alpha", sortOrder: 0 }),
+        createApi({ apiSlug: "beta", apiName: "Beta", sortOrder: 1 }),
+      ],
+      jest.fn(),
+      [],
+      {},
+      theme
+    );
+    const normalCard = getApiListItem(view.container, "Alpha");
+    expect(normalCard.getAttribute("aria-current")).toBe("true");
+    expect(normalCard.classList.contains("Mui-selected")).toBe(true);
+    expect(getComputedStyle(normalCard).backgroundColor).toBe(
+      hexToRgbString(theme.palette.secondary.main)
+    );
 
     view.unmount();
   });
@@ -1339,6 +1474,34 @@ describe("Apis model list", () => {
     expect(modelOptions).not.toContain("stale-model");
 
     view.unmount();
+  });
+
+  test("drops remote options on key change without changing the model or presets", async () => {
+    fetchModelCatalog.mockResolvedValueOnce({
+      models: ["private-model"],
+      thinkingCapabilities: {},
+    });
+    const api = createApi({
+      apiType: OPT_TRANS_APIMART,
+      enabledCapabilities: ["translate"],
+      model: "manual-model",
+    });
+    const view = await renderApis(api);
+    try {
+      const modelInput = getInput(view.container, "model");
+      const presets = modelInput.dataset.options;
+      expect(presets).toBeTruthy();
+      await act(async () => Simulate.focus(modelInput));
+      expect(modelInput.dataset.options).toContain("private-model");
+
+      await view.rerender([{ ...api, key: "other-key" }]);
+      const current = getInput(view.container, "model");
+      expect(current.dataset.options).toBe(presets);
+      expect(current.value).toBe("manual-model");
+      expect(fetchModelCatalog).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
+    }
   });
 
   test("resets model list error when url or key changes", async () => {
@@ -2441,11 +2604,9 @@ describe("Apis static thinking normalization", () => {
       expect(
         getInput(view.container, "thinkingMode").getAttribute("aria-invalid")
       ).not.toBe("true");
-      if (thinkingMode === "disabled") {
-        expect(view.container.textContent).toContain(
-          "gemini_thinking_minimum_helper"
-        );
-      }
+      expect(
+        view.container.textContent.includes("gemini_thinking_minimum_helper")
+      ).toBe(thinkingMode === "disabled");
       await act(async () => {
         Simulate.click(
           Array.from(view.container.querySelectorAll("button")).find(
@@ -2736,6 +2897,126 @@ describe("service capability field filtering", () => {
     jest.clearAllMocks();
     document.body.innerHTML = "";
   });
+  test("switching a WASM translation service to Hy-MT3 ONNX keeps translation enabled on WebGPU", async () => {
+    const view = await renderApis(
+      createApi({
+        apiType: "LocalAI",
+        sourceType: "local",
+        modelRef: "hy-mt3-1.8b",
+        device: "wasm",
+        enabledCapabilities: ["translate"],
+      })
+    );
+    try {
+      await act(async () =>
+        Simulate.change(getInput(view.container, "modelRef"), {
+          target: { value: "hy-mt3-1.8b-onnx" },
+        })
+      );
+      expect(getInput(view.container, "device").value).toBe("webgpu");
+      await act(async () => Simulate.click(getSaveButton(view.container)));
+      expect(view.update.mock.calls.at(-1)[0]).toMatchObject({
+        modelRef: "hy-mt3-1.8b-onnx",
+        device: "webgpu",
+        enabledCapabilities: ["translate"],
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("local TTS saves its voice, restores it, and resets it when switching engines", async () => {
+    const original = createApi({
+      apiType: "LocalAI",
+      sourceType: "local",
+      modelRef: "kokoro-82m",
+      device: "wasm",
+      enabledCapabilities: ["synthesizeSpeech"],
+    });
+    const view = await renderApis(original);
+    try {
+      expect(getInput(view.container, "voice").value).toBe("zf_xiaoxiao");
+      await act(async () =>
+        Simulate.change(getInput(view.container, "voice"), {
+          target: { value: "af_heart" },
+        })
+      );
+      await act(async () => Simulate.click(getSaveButton(view.container)));
+      const saved = view.update.mock.calls[0][0];
+      expect(saved.voice).toBe("af_heart");
+      await view.rerender([saved]);
+      expect(getInput(view.container, "voice").value).toBe("af_heart");
+      await act(async () =>
+        Simulate.change(getInput(view.container, "modelRef"), {
+          target: { value: "audio8-tts-0.1b-int8" },
+        })
+      );
+      expect(getInput(view.container, "voice").value).toBe("default");
+      await act(async () =>
+        Simulate.change(getInput(view.container, "voice"), {
+          target: { value: "en_female_warm" },
+        })
+      );
+      await act(async () => Simulate.click(getSaveButton(view.container)));
+      expect(view.update.mock.calls.at(-1)[0]).toMatchObject({
+        modelRef: "audio8-tts-0.1b-int8",
+        voice: "en_female_warm",
+      });
+      await act(async () =>
+        Simulate.change(getInput(view.container, "modelRef"), {
+          target: { value: "whisper-base-timestamped" },
+        })
+      );
+      expect(view.container.querySelector('[name="voice"]')).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("system TTS refreshes late voices and saves the selected playback name", async () => {
+    const originalSynth = globalThis.speechSynthesis;
+    let refresh;
+    const getVoices = jest.fn(() => []);
+    const removeEventListener = jest.fn();
+    globalThis.speechSynthesis = {
+      getVoices,
+      addEventListener: (_event, listener) => {
+        refresh = listener;
+      },
+      removeEventListener,
+    };
+    const view = await renderApis(
+      createApi({
+        apiType: "SystemTTS",
+        sourceType: "builtin",
+        enabledCapabilities: ["speak"],
+      })
+    );
+    try {
+      expect(getInput(view.container, "voice").value).toBe("");
+      getVoices.mockReturnValue([{ name: "Test voice", lang: "en-US" }]);
+      await act(async () => {
+        refresh();
+      });
+      await act(async () =>
+        Simulate.change(getInput(view.container, "voice"), {
+          target: { value: "Test voice" },
+        })
+      );
+      await act(async () => Simulate.click(getSaveButton(view.container)));
+      expect(view.update).toHaveBeenCalledWith(
+        expect.objectContaining({ voice: "Test voice" })
+      );
+    } finally {
+      view.unmount();
+      expect(removeEventListener).toHaveBeenCalledWith(
+        "voiceschanged",
+        refresh
+      );
+      if (originalSynth === undefined) delete globalThis.speechSynthesis;
+      else globalThis.speechSynthesis = originalSynth;
+    }
+  });
   test.each(["recognizeText", "transcribe", "synthesizeSpeech", "evaluate"])(
     "local %s hides all language and translation fields",
     async (cap) => {
@@ -2944,6 +3225,104 @@ test("quick translation cancels its request when its service detail unmounts", a
     await act(async () => finish({ trText: "late translation" }));
   } finally {
     if (!unmounted) view.unmount();
+    jest.clearAllMocks();
+  }
+});
+
+test("clearing legacy API hooks guards in-flight saves, rolls back on failure with feedback, and preserves other drafts", async () => {
+  const initialApi = createApi({
+    apiName: "Original Name",
+    reqHook: "return args;",
+  });
+  let currentApi = initialApi;
+  let settleUpdate;
+  let shouldFail = true;
+  let view;
+  const update = jest.fn((patch) => {
+    const previous = currentApi;
+    // 模拟 useStorage 乐观写入：先发布清空后的值，失败时回滚发布旧值再 reject
+    currentApi = { ...previous, ...patch };
+    let resolvePromise;
+    let rejectPromise;
+    const pending = new Promise((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
+    settleUpdate = async () => {
+      if (shouldFail) {
+        currentApi = previous;
+        await view.rerender([currentApi]);
+        rejectPromise(new Error("Storage write failed"));
+      } else {
+        resolvePromise();
+      }
+      await Promise.resolve();
+    };
+    void view.rerender([currentApi]);
+    return pending;
+  });
+
+  view = await renderApis(initialApi, update);
+  try {
+    // 保留其他未保存草稿
+    const apiNameInput = getInput(view.container, "apiName");
+    await act(async () =>
+      Simulate.change(apiNameInput, {
+        target: { name: "apiName", value: "Unsaved Draft" },
+      })
+    );
+
+    const findClearButton = () =>
+      Array.from(view.container.querySelectorAll("button")).find((btn) =>
+        btn.textContent.includes("清理旧 Hook 并保存")
+      );
+    expect(findClearButton()).toBeDefined();
+
+    // 首次点击触发持久化，在途时重复点击被保护
+    await act(async () => {
+      findClearButton().click();
+    });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith({ reqHook: "", resHook: "" });
+    const inFlightButton = findClearButton();
+    expect(!inFlightButton || inFlightButton.disabled).toBe(true);
+    await act(async () => {
+      inFlightButton?.click();
+    });
+    expect(update).toHaveBeenCalledTimes(1);
+
+    // 持久化失败并回滚：显示错误反馈，保留重试入口及其他未保存草稿
+    await act(async () => {
+      await settleUpdate();
+    });
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain("Storage write failed");
+    await act(async () => {
+      Array.from(dialog.querySelectorAll("button"))
+        .find((button) => button.textContent === "知道了")
+        .click();
+    });
+
+    const retryButton = findClearButton();
+    expect(retryButton).toBeDefined();
+    expect(retryButton.disabled).toBe(false);
+    expect(getInput(view.container, "apiName").value).toBe("Unsaved Draft");
+
+    // 再次点击一键重试成功：仅清理 Hook，继续保留其他未保存草稿
+    shouldFail = false;
+    await act(async () => {
+      retryButton.click();
+    });
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith({ reqHook: "", resHook: "" });
+    await act(async () => {
+      await settleUpdate();
+    });
+    expect(findClearButton()).toBeUndefined();
+    expect(getInput(view.container, "apiName").value).toBe("Unsaved Draft");
+  } finally {
+    view.unmount();
     jest.clearAllMocks();
   }
 });

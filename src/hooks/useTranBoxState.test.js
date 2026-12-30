@@ -80,8 +80,8 @@ describe("useTranBoxState", () => {
     });
   });
 
-  // These expectations use TRANBOX_SIDE_GRIP_WIDTH (16) and TRANBOX_CHROME_HEIGHT (68).
-  // Update them when either constant in tranboxPosition.js changes.
+  // 以下预期值基于 TRANBOX_SIDE_GRIP_WIDTH (16) 和 TRANBOX_CHROME_HEIGHT (68)。
+  // tranboxPosition.js 中任一常量变化时，同步更新这些预期值。
   test("clamps restored fixed-position boxes inside the viewport", async () => {
     getTranBox.mockResolvedValue({ w: 320, h: 240, x: 790, y: 480 });
     const controller = renderTranBoxState();

@@ -1,6 +1,4 @@
 import { supportsTouch } from "./touchCapability";
-import ShadowDomManager from "./shadowDomManager";
-import { TouchTranslateStatus } from "../components/TouchTranslateControl";
 import { isInBlacklist } from "./blacklist";
 import {
   MSG_TOUCH_TRANSLATE_MODE_SET,
@@ -12,6 +10,7 @@ import { InputTranslator } from "./inputTranslate";
 import { TransboxManager } from "./tranbox";
 import { shortcutRegister } from "./shortcut";
 import { sendIframeMsg, sendTopMsg } from "./iframe";
+import { frameRulePatch, readPageMessage } from "./pageMessages";
 import {
   EVENT_KISS_INNER,
   EVENT_KISS_TRANSLATOR,
@@ -23,6 +22,7 @@ import { touchTapListener } from "./touch";
 import { PopupManager } from "./popupManager";
 import { FabManager } from "./fabManager";
 import { RuleEditorManager } from "./ruleEditorManager";
+import { AreaSelectOverlay } from "./areaSelectOverlay";
 import { ImageTranslateManager } from "./imageTranslate/imageTranslateManager";
 import {
   OPT_SHORTCUT_TRANSLATE,
@@ -51,6 +51,8 @@ import {
   MSG_VALIDATE_DOCUMENT,
   MSG_GET_PAGE_TRANSLATION_STATE,
   MSG_IMAGE_SCREENSHOT,
+  MSG_TRANSLATE_IMAGE,
+  MSG_AREA_SELECT_TRANSLATE,
 } from "../config/msg";
 
 /**
@@ -64,7 +66,6 @@ import {
 export default class TranslatorManager {
   // 全局注册项的清理句柄；这些只随 start/stop 注册，restart 时不重复注册。
   #touchMode = "off";
-  #touchStatus = null;
   #clearShortcuts = [];
   #menuCommandIds = [];
   #clearTouchListeners = [];
@@ -106,6 +107,8 @@ export default class TranslatorManager {
   #storageChangeHandler = null;
   #storageChanges = null;
   #storageRevision = 0;
+  #contextMenuImage = null;
+  #resumeAreaSelectInteractions = null;
 
   // 运行期子模块实例。它们可能挂载 DOM，因此随 restart 销毁并重建。
   _translator = null;
@@ -114,6 +117,7 @@ export default class TranslatorManager {
   _popupManager = null;
   _fabManager = null;
   _ruleEditorManager = null;
+  _areaSelectOverlay = null;
   _imageTranslateManager = null;
 
   /**
@@ -206,7 +210,7 @@ export default class TranslatorManager {
     }
     this.#storageRevision += 1;
 
-    // 必须在 destroy 前快照：Translator.stop() 会把实例内 rule.transOpen 改成 false。
+    // Read live settings and the pre-preview state while the editor session still exists.
     const state = this.#snapshotRuntimeState();
     this.#destroyRuntimeModules();
 
@@ -251,6 +255,11 @@ export default class TranslatorManager {
       window.removeEventListener("message", this.#innerMessageHandler);
     } else {
       browser.runtime.onMessage.removeListener(this.#browserMessageHandler);
+      window.removeEventListener(
+        "contextmenu",
+        this.#rememberContextMenuImage,
+        true
+      );
       if (this.#isIframe) {
         window.removeEventListener("message", this.#innerMessageHandler);
       }
@@ -304,13 +313,6 @@ export default class TranslatorManager {
 
     // Frames keep page, selection, and hover translation, but no top-level UI.
     if (!this.#isIframe) {
-      this.#touchStatus = new ShadowDomManager({
-        id: "kiss-touch-status",
-        className: "notranslate",
-        reactComponent: TouchTranslateStatus,
-        props: { processActions: this.#processActions.bind(this) },
-      });
-      this.#touchStatus.show();
       this._inputTranslator = new InputTranslator(
         this.#cloneConfig(this.#setting)
       );
@@ -320,17 +322,7 @@ export default class TranslatorManager {
       });
       this._ruleEditorManager = new RuleEditorManager({
         translator: this._translator,
-        pauseInteractions: () => {
-          const selectionEnabled = this._transboxManager.isEnabled();
-          const inputEnabled = this._translator.setting.inputRule?.transOpen;
-          this._transboxManager.disable();
-          this._inputTranslator.disable();
-          return () => {
-            if (selectionEnabled) this._transboxManager?.enable();
-            if (inputEnabled) this._inputTranslator?.enable();
-            this.#notifyTouchState();
-          };
-        },
+        pauseInteractions: () => this.#pausePageInteractions(),
       });
       this._fabManager = new FabManager({
         processActions: this.#processActions.bind(this),
@@ -353,6 +345,68 @@ export default class TranslatorManager {
     }
   }
 
+  #pausePageInteractions({ suspendFab = false } = {}) {
+    const selectionEnabled = Boolean(this._transboxManager?.isEnabled());
+    const inputEnabled = Boolean(
+      this._translator?.setting?.inputRule?.transOpen
+    );
+    this._transboxManager?.disable();
+    this._inputTranslator?.disable();
+    if (suspendFab) {
+      this._fabManager?.suspend();
+    }
+    return () => {
+      if (selectionEnabled) this._transboxManager?.enable();
+      if (inputEnabled) this._inputTranslator?.enable();
+      if (suspendFab) {
+        this._fabManager?.resume();
+      }
+      this.#notifyTouchState();
+    };
+  }
+
+  #openAreaSelect() {
+    if (this.#isIframe || this.#transboxOnly || !this._translator) {
+      return { error: "Area selection is unavailable in this frame." };
+    }
+    if (this._ruleEditorManager?.session) {
+      return {
+        error: "Page controls are paused while the rule editor is open.",
+      };
+    }
+    if (this._areaSelectOverlay?.isOpen) {
+      this._areaSelectOverlay.close();
+      this._areaSelectOverlay = null;
+      return { ...this.#getRuntimeResponse(), areaSelectOpened: false };
+    }
+    const overlay = new AreaSelectOverlay({
+      translator: this._translator,
+      onOpen: () => {
+        this.#resumeAreaSelectInteractions = this.#pausePageInteractions({
+          suspendFab: true,
+        });
+        this._popupManager?.hide();
+      },
+      onClose: () => {
+        if (this._areaSelectOverlay === overlay) {
+          this._areaSelectOverlay = null;
+        }
+        const resume = this.#resumeAreaSelectInteractions;
+        this.#resumeAreaSelectInteractions = null;
+        resume?.();
+      },
+    });
+    this._areaSelectOverlay = overlay;
+    const opened = overlay.start();
+    if (!opened) {
+      if (this._areaSelectOverlay === overlay) {
+        this._areaSelectOverlay = null;
+      }
+      return { error: "Area selection could not be opened." };
+    }
+    return { ...this.#getRuntimeResponse(), areaSelectOpened: true };
+  }
+
   /**
    * 销毁运行期子模块，并清空引用以帮助 GC。
    *
@@ -360,8 +414,10 @@ export default class TranslatorManager {
    * restart 只调用本方法，避免重复注册全局入口。
    */
   #destroyRuntimeModules() {
-    this.#touchStatus?.destroy();
-    this.#touchStatus = null;
+    this.#contextMenuImage = null;
+    this._areaSelectOverlay?.destroy();
+    this._areaSelectOverlay = null;
+    this.#resumeAreaSelectInteractions = null;
     this._ruleEditorManager?.destroy();
     this._ruleEditorManager = null;
     this._popupManager?.destroy();
@@ -708,6 +764,13 @@ export default class TranslatorManager {
       window.addEventListener("message", this.#innerMessageHandler);
     } else {
       browser.runtime.onMessage.addListener(this.#browserMessageHandler);
+      if (!this.#transboxOnly) {
+        window.addEventListener(
+          "contextmenu",
+          this.#rememberContextMenuImage,
+          true
+        );
+      }
       if (this.#isIframe) {
         window.addEventListener("message", this.#innerMessageHandler);
       }
@@ -715,6 +778,17 @@ export default class TranslatorManager {
 
     window.addEventListener(EVENT_KISS_TRANSLATOR, this.#windowMessageHandler);
   }
+
+  #rememberContextMenuImage = (event) => {
+    if (!event.isTrusted) return;
+    // 浏览器回传图片 URL，但同一页面可能有多张图共用 URL，因此记录实际点击的元素。
+    const image = event
+      .composedPath()
+      .find((node) => node instanceof HTMLImageElement);
+    this.#contextMenuImage = image
+      ? { image, srcUrl: image.currentSrc || image.src }
+      : null;
+  };
 
   /** Keep the active document's API list current without recreating its UI. */
   #setupStorageListener() {
@@ -842,17 +916,33 @@ export default class TranslatorManager {
 
   /**
    * 处理同窗口 CustomEvent 通信。
+   * 网页公开接口只接收固定动作及其必要参数。
    */
   #handleWindowMessage(event) {
-    logger.child("translator-manager").debug("handle window message:", event);
-    this.#processActions(event.detail);
+    this.#handlePageMessage(event, false);
   }
 
   /**
    * 处理 iframe 或页面内 postMessage 通信。
+   * 跨窗口消息始终不可信，只同步 UI 状态和有限的面板规则字段。
    */
   #handleInnerMessage(event) {
-    this.#processActions(event.data);
+    this.#handlePageMessage(event, true);
+  }
+
+  #handlePageMessage(event, isFrame) {
+    let message;
+    try {
+      message = readPageMessage(
+        isFrame ? event.data : event.detail,
+        isFrame,
+        this.#setting
+      );
+    } catch (_error) {
+      // Page-owned getters and proxies may throw while being read.
+      return;
+    }
+    if (message) this.#processActions(message);
   }
 
   /**
@@ -1060,12 +1150,18 @@ export default class TranslatorManager {
     if (action === MSG_TOUCH_TRANSLATE_MODE_SET) {
       if (
         (!this._ruleEditorManager?.session || args?.mode === "off") &&
-        ["off", "tap", "swipe"].includes(args?.mode)
+        ["off", "tap", "swipe"].includes(args?.mode) &&
+        (args.direction === undefined ||
+          ["left", "right"].includes(args.direction))
       ) {
-        this.#touchMode = this._translator?.setTouchMode(args.mode) || "off";
+        this.#touchMode =
+          (args.direction === undefined
+            ? this._translator?.setTouchMode(args.mode)
+            : this._translator?.setTouchMode(args.mode, args.direction)) ||
+          "off";
         // Saved modes also start in child frames, which have no status bar.
         // Relay off even for extension commands so their controls can stop them.
-        if (args.mode === "off") sendIframeMsg(action, args);
+        if (args.mode === "off") sendIframeMsg(action, { mode: "off" });
       }
       const touchTranslate = this.#getTouchState();
       this.#notifyTouchState();
@@ -1075,6 +1171,10 @@ export default class TranslatorManager {
     if (action === MSG_RULE_EDITOR) {
       if (!this._ruleEditorManager) {
         return { error: "The rule editor is unavailable in this frame." };
+      }
+      if (this._areaSelectOverlay?.isOpen) {
+        this._areaSelectOverlay.close();
+        this._areaSelectOverlay = null;
       }
       this._ruleEditorManager.open();
       if (
@@ -1091,6 +1191,9 @@ export default class TranslatorManager {
       return {
         error: "Page controls are paused while the rule editor is open.",
       };
+    }
+    if (action === MSG_AREA_SELECT_TRANSLATE) {
+      return this.#openAreaSelect();
     }
 
     const requiresTranslator = [
@@ -1137,7 +1240,13 @@ export default class TranslatorManager {
       action !== MSG_POPUP_TOGGLE &&
       action !== MSG_TRANS_GETRULE
     ) {
-      sendIframeMsg(action, args);
+      if (action === MSG_TRANS_PUTRULE) {
+        const patch = frameRulePatch(args, this.#setting, true);
+        if (patch) sendIframeMsg(action, patch);
+      } else {
+        const message = readPageMessage({ action, args }, true, this.#setting);
+        if (message) sendIframeMsg(message.action, message.args);
+      }
     }
 
     logger.child("translator-manager").debug("process action:", action, args);
@@ -1179,6 +1288,26 @@ export default class TranslatorManager {
       case MSG_IMAGE_SCREENSHOT:
         this._imageTranslateManager?.startScreenshot();
         break;
+      case MSG_TRANSLATE_IMAGE: {
+        if (!fromExt || this.#transboxOnly) break;
+        const target = this.#contextMenuImage;
+        this.#contextMenuImage = null;
+        if (
+          !target?.image.isConnected ||
+          args?.srcUrl !== target.srcUrl ||
+          (target.image.currentSrc || target.image.src) !== target.srcUrl
+        ) {
+          break;
+        }
+        // 子 frame 仅在显式翻译图片时创建弹窗，不启动悬停按钮或截图框选。
+        this._imageTranslateManager ??= new ImageTranslateManager({
+          setting: this.#cloneConfig(this._translator.setting),
+          rule: this.#cloneConfig(this._translator.rule),
+          isIframe: this.#isIframe,
+        });
+        this._imageTranslateManager.openImage(target.image, "all");
+        break;
+      }
       case MSG_TRANSBOX_TOGGLE:
         if (typeof args?.enabled === "boolean") {
           args.enabled

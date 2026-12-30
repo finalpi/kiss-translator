@@ -5,6 +5,9 @@ import {
   STOKEY_SETTING_OLD,
   STOKEY_RULES,
   STOKEY_RULES_IGNORE_MIGRATED,
+  STOKEY_RULES_KEEP_CODE_LINK_MIGRATED,
+  STOKEY_RULES_MATH_SELECTORS_MIGRATED,
+  STOKEY_RULES_ROOT_TRANSLATE_MIGRATED,
   STOKEY_RULES_OLD,
   STOKEY_WORDS,
   STOKEY_FAB,
@@ -17,6 +20,7 @@ import {
   DEFAULT_RULES,
   GLOBLA_RULE,
   DEFAULT_SYNC,
+  DEFAULT_SYNC_CONNECTION,
   BUILTIN_RULES,
   getSettingVersion,
   migrateSettingPromptsToV2,
@@ -28,11 +32,14 @@ import {
   DEFAULT_TRANBOX_SETTING,
   DEFAULT_IMAGE_TRANSLATE_SETTING,
   DEFAULT_MOUSE_HOVER_SETTING,
+  OPT_STYLE_ALL,
   normalizeApiThinkingSettings,
   KV_SETTING_KEY,
   KV_RULES_KEY,
   KV_WORDS_KEY,
 } from "../config";
+import { resolveIconStyle } from "../styles/iconStyleStore";
+import { resolveIconColorHex } from "../styles/m3";
 import { isExt, isGm } from "./client";
 import { browser } from "./browser";
 import { logger } from "./log";
@@ -57,13 +64,7 @@ const EDIT_DEFAULTS = {
   [STOKEY_FAB]: {},
   [STOKEY_TRANBOX]: {},
 };
-const DESTINATION_FIELDS = [
-  "syncType",
-  "syncUrl",
-  "syncUser",
-  "syncKey",
-  "syncEncryptKey",
-];
+const DESTINATION_FIELDS = Object.keys(DEFAULT_SYNC_CONNECTION);
 
 /** Update metadata under the same boundary as related business writes. */
 export function updateSyncState(updater, options) {
@@ -241,8 +242,11 @@ export function withTransaction(operation) {
           : current
         : originals.get(key);
       if (key === STOKEY_SYNC && value && current) {
+        // 用 DEFAULT_SYNC 兜底比较，避免旧版存储缺少新增 S3 字段时误判为切换了同步目标。
         const destinationChanged = DESTINATION_FIELDS.some(
-          (field) => current[field] !== value[field]
+          (field) =>
+            (current[field] ?? DEFAULT_SYNC[field]) !==
+            (value[field] ?? DEFAULT_SYNC[field])
         );
         const revision = current.destinationRevision || 0;
         value = {
@@ -434,22 +438,33 @@ async function stageEdit(
       updateAt: meta.updateAt || 0,
     };
   value = await stage(key, value, false, { userEdit: true });
-  let updateAt = meta.updateAt || 0;
-  if (syncKey) {
-    updateAt = Math.max(timestamp, updateAt + 1);
-    await transaction.updateSyncState(() => ({
+  const updateAt = syncKey
+    ? await recordSyncEdit(transaction, syncKey, timestamp)
+    : 0;
+  return { value: cloneStorageValue(value), changed: true, updateAt };
+}
+
+/** Multi-key datasets such as terminology share one revision per local edit. */
+export async function recordSyncEdit(
+  transaction,
+  syncKey,
+  timestamp = Date.now()
+) {
+  const sync = await transaction.updateSyncState((current) => {
+    const meta = current.syncMeta?.[syncKey] || {};
+    return {
       ...current,
       syncMeta: {
         ...current.syncMeta,
         [syncKey]: {
           ...meta,
-          updateAt,
+          updateAt: Math.max(timestamp, (meta.updateAt || 0) + 1),
           ...(meta.firstAttemptAt ? { pendingUpload: true } : {}),
         },
       },
-    }));
-  }
-  return { value: cloneStorageValue(value), changed: true, updateAt };
+    };
+  });
+  return sync.syncMeta[syncKey].updateAt;
 }
 
 /** Keep an edit and its timestamp in the same ordered write operation. */
@@ -473,19 +488,20 @@ export function saveEdit(
   );
 }
 
+/** Local backups and cloud sync must use the same defaults and migrations. */
+export async function readSyncValue(transaction, storageKey) {
+  const rawValue = await transaction.getObj(storageKey);
+  if (storageKey === STOKEY_SETTING) return normalizeStoredSetting(rawValue);
+  if (storageKey === STOKEY_RULES) return rawValue || DEFAULT_RULES;
+  if (storageKey === STOKEY_WORDS) return rawValue || {};
+  return rawValue;
+}
+
 /** Read business data and sync settings within the page's write boundary. */
 export function readSyncSnapshot(storageKey) {
   return withTransaction(async (transaction) => {
-    const rawValue = await transaction.getObj(storageKey);
+    const value = await readSyncValue(transaction, storageKey);
     const syncConfig = (await transaction.getObj(STOKEY_SYNC)) || DEFAULT_SYNC;
-    const value =
-      storageKey === STOKEY_SETTING
-        ? normalizeStoredSetting(rawValue)
-        : storageKey === STOKEY_RULES
-          ? rawValue || DEFAULT_RULES
-          : storageKey === STOKEY_WORDS
-            ? rawValue || {}
-            : rawValue;
     return { value, syncConfig };
   });
 }
@@ -547,9 +563,21 @@ const mergeSettingWithDefault = (setting) => {
     version: setting?.version ?? DEFAULT_SETTING.version,
   };
 
-  // 设置读取时只在内存中归一化一次，避免每次请求重复解析模型能力。
+  const styleCycle = Array.isArray(mergedSetting.styleCycle)
+    ? mergedSetting.styleCycle
+    : DEFAULT_SETTING.styleCycle;
+  const availableStyles = new Set([
+    ...OPT_STYLE_ALL,
+    ...(Array.isArray(mergedSetting.customStyles)
+      ? mergedSetting.customStyles.map((style) => style?.styleSlug)
+      : []),
+  ]);
   return {
     ...mergedSetting,
+    styleCycle: [...new Set(styleCycle)].filter(
+      (slug) => typeof slug === "string" && availableStyles.has(slug)
+    ),
+    // 在读取设置时统一归一化，避免每次请求重复解析模型能力。
     transApis: normalizeApiThinkingSettings(mergedSetting.transApis),
   };
 };
@@ -582,7 +610,7 @@ export const runDataMigration = async () => {
               "select",
               "option",
               ".notranslate",
-              "[translate='no']",
+              "[translate='no']:not(html):not(body)",
               "svg",
               ".MathJax_Display",
             ],
@@ -632,6 +660,138 @@ export const runDataMigration = async () => {
       // A format migration is not a user edit and must not win sync conflicts.
       await transaction.setObj(STOKEY_RULES, nextRules);
       await transaction.setObj(STOKEY_RULES_IGNORE_MIGRATED, true);
+    });
+    await withTransaction(async (transaction) => {
+      if (!(await transaction.getObj(STOKEY_RULES_IGNORE_MIGRATED))) return;
+      if (await transaction.getObj(STOKEY_RULES_KEEP_CODE_LINK_MIGRATED))
+        return;
+      const rules = await transaction.getObj(STOKEY_RULES);
+      const globalRule = Array.isArray(rules)
+        ? rules.find((rule) => rule.pattern === "*")
+        : null;
+      if (globalRule && typeof globalRule.keepSelector === "string") {
+        let selectors;
+        try {
+          selectors = splitSelectorList(globalRule.keepSelector);
+        } catch (err) {
+          logger
+            .child("storage")
+            .warn("Skipping invalid keepSelector code-link migration:", err);
+          return;
+        }
+        const patchMode = selectors.some((item) => /^[+-]/.test(item));
+        if (!patchMode && selectors.includes("a:has(code)")) {
+          // 仅移除旧版全局默认带入的 a:has(code)，避免覆盖增量补丁或复合选择器（如 a:has(code, cite)）
+          const nextGlobal = {
+            ...globalRule,
+            keepSelector: selectors
+              .filter((selector) => selector !== "a:has(code)")
+              .join(", "),
+          };
+          const nextRules = rules.map((rule) =>
+            rule === globalRule ? nextGlobal : rule
+          );
+          await transaction.setObj(STOKEY_RULES, nextRules);
+        }
+      }
+      await transaction.setObj(STOKEY_RULES_KEEP_CODE_LINK_MIGRATED, true);
+    });
+    await withTransaction(async (transaction) => {
+      if (!(await transaction.getObj(STOKEY_RULES_IGNORE_MIGRATED))) return;
+      if (await transaction.getObj(STOKEY_RULES_MATH_SELECTORS_MIGRATED))
+        return;
+      const rules = await transaction.getObj(STOKEY_RULES);
+      const globalRule = Array.isArray(rules)
+        ? rules.find((rule) => rule.pattern === "*")
+        : null;
+      if (globalRule) {
+        const nextGlobal = { ...globalRule };
+        let changed = false;
+        try {
+          for (const [field, additions] of [
+            [
+              "ignoreSelector",
+              [".katex-display", "mjx-container[display='true']"],
+            ],
+            ["keepSelector", [".katex", "mjx-container"]],
+          ]) {
+            const raw = nextGlobal[field] ?? GLOBLA_RULE[field];
+            if (typeof raw !== "string") continue;
+            const selectors = [...new Set(splitSelectorList(raw))];
+            const patchMode = selectors.some((item) => /^[+-]/.test(item));
+            let fieldChanged = false;
+            for (const selector of additions) {
+              if (
+                !selectors.some(
+                  (item) => item.replace(/^[+-]\s*/, "") === selector
+                )
+              ) {
+                selectors.push(patchMode ? `+${selector}` : selector);
+                fieldChanged = true;
+              }
+            }
+            if (fieldChanged) {
+              nextGlobal[field] = selectors.join(", ");
+              changed = true;
+            }
+          }
+        } catch (err) {
+          logger
+            .child("storage")
+            .warn("Skipping invalid math selector migration:", err);
+          return;
+        }
+        if (changed) {
+          const nextRules = rules.map((rule) =>
+            rule === globalRule ? nextGlobal : rule
+          );
+          await transaction.setObj(STOKEY_RULES, nextRules);
+        }
+      }
+      await transaction.setObj(STOKEY_RULES_MATH_SELECTORS_MIGRATED, true);
+    });
+    await withTransaction(async (transaction) => {
+      if (!(await transaction.getObj(STOKEY_RULES_IGNORE_MIGRATED))) return;
+      if (await transaction.getObj(STOKEY_RULES_ROOT_TRANSLATE_MIGRATED))
+        return;
+      const rules = await transaction.getObj(STOKEY_RULES);
+      const globalRule = Array.isArray(rules)
+        ? rules.find((rule) => rule.pattern === "*")
+        : null;
+      if (globalRule && typeof globalRule.ignoreSelector === "string") {
+        let selectors;
+        try {
+          selectors = splitSelectorList(globalRule.ignoreSelector);
+        } catch (err) {
+          logger
+            .child("storage")
+            .warn("Skipping invalid root translate selector migration:", err);
+          return;
+        }
+        // 仅改写无条件命中的旧默认；补丁模式或已手工改过的列表保持原样。
+        // 迁移一次后标记完成，用户后续手动改回 [translate='no'] 不会被反复改写。
+        if (
+          !selectors.some((item) => /^[+-]/.test(item)) &&
+          selectors.includes("[translate='no']")
+        ) {
+          const nextRules = rules.map((rule) =>
+            rule === globalRule
+              ? {
+                  ...globalRule,
+                  ignoreSelector: selectors
+                    .map((selector) =>
+                      selector === "[translate='no']"
+                        ? "[translate='no']:not(html):not(body)"
+                        : selector
+                    )
+                    .join(", "),
+                }
+              : rule
+          );
+          await transaction.setObj(STOKEY_RULES, nextRules);
+        }
+      }
+      await transaction.setObj(STOKEY_RULES_ROOT_TRANSLATE_MIGRATED, true);
     });
   } catch (err) {
     logger.child("storage").warn("Selector migration failed:", err);
@@ -688,6 +848,13 @@ export const normalizeStoredSetting = (rawSetting) => {
   if (typeof setting.darkMode === "boolean") {
     setting = { ...setting, darkMode: setting.darkMode ? "dark" : "light" };
   }
+
+  // 图标外观键归一：非法/缺省值回落默认（与 darkMode 布尔兼容同落点）。
+  setting = {
+    ...setting,
+    iconStyle: resolveIconStyle(setting.iconStyle),
+    iconColor: resolveIconColorHex(setting.iconColor),
+  };
 
   return mergeSettingWithDefault(setting);
 };

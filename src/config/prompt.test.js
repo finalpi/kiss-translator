@@ -34,7 +34,9 @@ import {
   API_SPE_TYPES,
   DEFAULT_API_LIST,
   GEMINI_GENERATE_CONTENT_URL,
+  GEMINI_INTERACTIONS_URL,
   OPT_TRANS_GEMINI,
+  OPT_TRANS_GEMINI_2,
   defaultNobatchPrompt,
   defaultNobatchUserPrompt,
   defaultNobatchPromptConcise,
@@ -49,7 +51,7 @@ import {
   defaultSystemPrompt,
   defaultSystemPromptJson,
 } from "./api";
-import { I18N, UI_LANGS } from "./i18n";
+import { I18N, UI_LANGS, newI18n } from "./i18n";
 
 describe("prompt settings", () => {
   test("rewrites Gemini Interactions URL back to GEMINI_GENERATE_CONTENT_URL in V3 migration", () => {
@@ -69,7 +71,7 @@ describe("prompt settings", () => {
         {
           apiSlug: "Gemini_copy",
           apiType: OPT_TRANS_GEMINI,
-          url: interactionsUrl,
+          url: GEMINI_INTERACTIONS_URL,
         },
         {
           apiSlug: "Gemini_proxy",
@@ -87,7 +89,31 @@ describe("prompt settings", () => {
     });
     expect(migrated.transApis[1].url).toBe(GEMINI_GENERATE_CONTENT_URL);
     expect(migrated.transApis[2].url).toBe(customUrl);
+    expect(setting.transApis[0].url).toBe(interactionsUrl);
     expect(migrateSettingToV3(migrated)).toBe(migrated);
+  });
+
+  test.each([
+    [OPT_TRANS_GEMINI_2, GEMINI_INTERACTIONS_URL],
+    [OPT_TRANS_GEMINI, "https://proxy.example.com/v1/interactions"],
+    [
+      OPT_TRANS_GEMINI,
+      "https://generativelanguage.googleapis.com/v1beta/models",
+    ],
+  ])("V3 preserves %s with URL %s", (apiType, url) => {
+    const migrated = migrateSettingToV3({
+      version: SETTINGS_VERSION_V2,
+      transApis: [{ apiType, url }],
+    });
+    expect(migrated.transApis).toEqual([{ apiType, url }]);
+  });
+
+  test("keeps Interactions URLs configured after the V3 migration", () => {
+    const setting = {
+      version: SETTINGS_VERSION_V3,
+      transApis: [{ apiType: OPT_TRANS_GEMINI, url: GEMINI_INTERACTIONS_URL }],
+    };
+    expect(migrateSettingToV3(setting)).toBe(setting);
   });
 
   test("migrates v1 inline api prompts into v2 custom prompt references", () => {
@@ -516,11 +542,54 @@ describe("visual parsing prompt settings", () => {
     PRESET_PROMPTS,
     DEFAULT_VLM_PROMPT_SLUG,
     PROMPT_CATEGORY_VLM,
+    getPromptCategoryDisplayName,
     getVlmPromptOptions,
     resolveVlmPrompt,
+    resolveVlmPromptDefinition,
+    resolveVlmPromptSlug,
     migrateSettingToV5,
     removePromptReferences,
   } = require("./prompt");
+  test("shared English labels describe the visual category and preset", () => {
+    const i18n = newI18n("en");
+    const preset = PRESET_PROMPTS.find(
+      ({ slug }) => slug === DEFAULT_VLM_PROMPT_SLUG
+    );
+    expect(getPromptCategoryDisplayName(PROMPT_CATEGORY_VLM, i18n)).toBe(
+      "Visual parsing (VLM)"
+    );
+    expect(getPromptDisplayName(preset, i18n)).toBe(
+      "Visual parsing (Markdown)"
+    );
+  });
+  test.each(["index-translate", "openai-compatible-bundle"])(
+    "keeps existing structured vision selections for %s",
+    (pluginId) => {
+      const api = {
+        provider: {
+          source: { pluginId, serviceId: "vision" },
+          capabilities: { parseImage: { includesTranslation: true } },
+          implementation: { kind: "declarative" },
+          defaultPrompts: {
+            vlm: [{ id: "plain-text", userPrompt: "Extract source only" }],
+          },
+        },
+      };
+      for (const id of ["image-translation", "image-bilingual"]) {
+        const saved = `plugin:${pluginId}:vision:vlm:${id}`;
+        const canonical = `vlm-${id}`;
+        expect(resolveVlmPromptSlug(saved, api)).toBe(canonical);
+        expect(resolveVlmPromptDefinition([], saved, api)).toMatchObject({
+          slug: canonical,
+          protocol: "image-json",
+        });
+        expect(resolveVlmPrompt([], saved, api)).toBe(
+          resolveVlmPrompt([], canonical, api)
+        );
+      }
+      expect(resolveVlmPromptDefinition([], "", api).protocol).toBeUndefined();
+    }
+  );
   test("uses the generic default and accepts only visual templates", () => {
     expect(getVlmPromptOptions(PRESET_PROMPTS).length).toBe(6);
     expect(resolveVlmPrompt([], "missing")).toContain("Markdown");
@@ -692,7 +761,7 @@ test.each([false, true])(
       batchUserPrompt: "{{segments}}",
       ...(plugin && {
         provider: {
-          implementation: { kind: "script" },
+          implementation: { kind: "declarative" },
           defaultPrompts: {
             batch: [
               {
@@ -720,7 +789,7 @@ test.each(["batch", "nobatch", "dictionary"])(
     }[slot];
     const resolved = resolveApiPromptSettings({
       provider: {
-        implementation: { kind: "script" },
+        implementation: { kind: "declarative" },
         capabilities: {
           translate: { outputModes: ["text"] },
           dictionary: { outputModes: ["text"] },
@@ -732,3 +801,17 @@ test.each(["batch", "nobatch", "dictionary"])(
     expect((resolved[fields[0]] + resolved[fields[1]]).trim()).not.toBe("");
   }
 );
+
+test("structured vision presets retain protocol metadata through custom copies and serialization", () => {
+  for (const slug of ["vlm-image-translation", "vlm-image-bilingual"]) {
+    const preset = PRESET_PROMPTS.find((prompt) => prompt.slug === slug);
+    const copy = normalizePrompt({
+      ...preset,
+      slug: "custom-" + slug,
+      name: "My image task",
+    });
+    expect(copy.protocol).toBe("image-json");
+    expect(normalizePrompt(JSON.parse(JSON.stringify(copy)))).toEqual(copy);
+    expect(copy.userPrompt).toContain("{{to}}");
+  }
+});

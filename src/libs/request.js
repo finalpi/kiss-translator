@@ -91,8 +91,11 @@ const parseResponseHeaders = (responseHeaders) => {
   try {
     responseHeaders &&
       responseHeaders.split(/\r?\n/).forEach((line) => {
-        const [name, value] = line.split(":").map((item) => item.trim());
-        if (name && value) {
+        const idx = line.indexOf(":");
+        if (idx <= 0) return;
+        const name = line.slice(0, idx).trim();
+        const value = line.slice(idx + 1).trim();
+        if (/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) && value) {
           headers[name] = value;
         }
       });
@@ -272,13 +275,14 @@ export const fetchPatcher = async (input, init = {}, opts) => {
  * @returns {Promise<*>} 解析后的响应数据。
  */
 export const fetchHandle = async ({ input, init, opts = {} }) => {
-  if (input === "local-ai://chat") {
+  if (process.env.REACT_APP_LITE !== "true" && input === "local-ai://chat") {
     const { requestLocalChat } = await import("./localAiTransport");
     return requestLocalChat(init, opts);
   }
   const diagnostic = await startHttpDiagnostic(input, init, {
     context: opts.diagnostic,
     secrets: opts.diagnosticSecrets,
+    omitBody: Boolean(opts.omitDiagnosticBody),
   });
   try {
     const res = await fetchPatcher(input, init, opts);

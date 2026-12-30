@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { assertBundle } from "./bundle-audit.mjs";
 
 const readJson = async (file) => JSON.parse(await fs.readFile(file, "utf8"));
 const exists = async (file) =>
@@ -10,6 +11,30 @@ const exists = async (file) =>
     () => false
   );
 const sites = await readJson("src/config/fileTranslationSites.json");
+const zipEntries = ["src/libs/epub/epubArchive.js", "src/libs/zipOutput.js"];
+
+test("file translation ZIP modules run on the standalone website", async () => {
+  const homepage = await readJson("tmp/build-analysis/homepage-modules.json");
+  for (const entry of zipEntries) assert.ok(homepage.includes(entry), entry);
+
+  function* moduleNames(modules) {
+    for (const module of modules) {
+      if (module.name) yield module.name.replaceAll("\\", "/");
+      if (module.modules) yield* moduleNames(module.modules);
+    }
+  }
+  for (const target of ["chrome", "firefox"]) {
+    const { modules } = await readJson(`tmp/build-analysis/${target}-webpack.json`);
+    assert.ok(modules.length, `${target} module graph is empty`);
+    for (const name of moduleNames(modules)) {
+      assert.ok(
+        !zipEntries.some((entry) => name.includes(entry)) &&
+          !name.includes("@zip.js/zip.js") && !name.includes("@zip.js+zip.js"),
+        `${target} contains standalone ZIP module ${name}`
+      );
+    }
+  }
+});
 
 test("homepage compilation excludes extension services and executable AI assets", async () => {
   const modules = await readJson("tmp/build-analysis/homepage-modules.json");
@@ -138,3 +163,77 @@ for (const target of ["edge-dev", "chrome", "firefox"])
     const script = await fs.readFile(`${root}/file-bridge.js`, "utf8");
     assert.ok(!script.includes("page-shared-options-popup"));
   });
+
+// Static import checks miss dynamically named workers and some hashed WASM assets.
+const localWorkers = ["asr", "doc", "jev", "llm", "llm-onnx", "ocr", "tts"].map(
+  (name) => `${name}-worker.js`
+);
+const wasmPrefixes = ["opencv", "ort-wasm", "wllama"];
+
+test("firefox background page loads the extension and Local AI runtime", async () => {
+  const root = "build/firefox";
+  const { background } = await readJson(`${root}/manifest.json`);
+  assert.deepEqual(
+    background,
+    { page: "local-ai-background.html" },
+    `${root}/manifest.json background`
+  );
+
+  const { pages, files } = await assertBundle(root, { runtime: true });
+  assert.deepEqual(
+    pages[background.page]?.scripts,
+    ["/offscreen.js", "/background.js"],
+    `${root}/${background.page} scripts`
+  );
+
+  const assets = files.filter(({ bytes }) => bytes > 0).map(({ name }) => name);
+  for (const name of [
+    "background.js",
+    "offscreen.js",
+    ...localWorkers.map((worker) => `local-ai/${worker}`),
+  ]) {
+    assert.ok(assets.includes(name), `Missing or empty ${root}/${name}`);
+  }
+  for (const prefix of wasmPrefixes) {
+    assert.ok(
+      assets.some(
+        (name) =>
+          name.startsWith(`local-ai/${prefix}-`) && name.endsWith(".wasm")
+      ),
+      `Missing or empty ${root}/local-ai/${prefix}-*.wasm`
+    );
+  }
+});
+
+test("firefox-lite uses background.js without Local AI resources", async () => {
+  const root = "build/firefox-lite";
+  assert.ok(
+    await exists(root),
+    `Missing ${root}: run pnpm build:firefox --lite`
+  );
+  const { background } = await readJson(`${root}/manifest.json`);
+  assert.deepEqual(
+    background,
+    { scripts: ["background.js"] },
+    `${root}/manifest.json background`
+  );
+  const script = await fs.stat(`${root}/background.js`);
+  assert.ok(script.isFile() && script.size > 0, `${root}/background.js`);
+  const forbidden = new Set([
+    "local-ai-background.html",
+    "offscreen.html",
+    "offscreen.js",
+    "local-ai",
+    ...localWorkers,
+  ]);
+  for (const entry of await fs.readdir(root, { recursive: true })) {
+    const name = path.basename(entry);
+    const runtimeWasm =
+      name.endsWith(".wasm") &&
+      wasmPrefixes.some((prefix) => name.startsWith(`${prefix}-`));
+    assert.ok(
+      !forbidden.has(name) && !runtimeWasm,
+      `Unexpected ${root}/${entry}`
+    );
+  }
+});

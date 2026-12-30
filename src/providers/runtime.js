@@ -1,12 +1,15 @@
 import { serviceInvocationOptions } from "./timeout";
 import { createProviderRegistry } from "./registry";
-import { createTransportBroker, createAssetStore } from "./transport";
+import {
+  createTransportBroker,
+  createAssetStore,
+  TRANSCRIBE_REQUEST_BODY_LIMIT,
+} from "./transport";
 import { projectInstanceConfig, validateServiceConfig } from "./instances";
 import { supportedCapabilities } from "./capabilities";
 import { providerHelpers } from "./sdk";
 import { createTranslationHelpers } from "./sdk/translation";
 import { runDeclarative } from "./declarative";
-import { createScriptExecutor } from "./scriptExecutor";
 import { importExecutionResources } from "./resources";
 
 /** Runs in an extension document. Cross-context callers must use the host bridge. */
@@ -34,6 +37,10 @@ export function invokeInstance(
       const broker = createTransportBroker(api, {
         signal: invocation.signal,
         assets,
+        requestBodyLimit:
+          capability === "transcribe"
+            ? TRANSCRIBE_REQUEST_BODY_LIMIT
+            : undefined,
         diagnostic: {
           ...options.diagnostic,
           requestId: invocation.requestId,
@@ -57,7 +64,7 @@ export function invokeInstance(
         },
       };
     },
-    runners: { declarative: runDeclarative, script: createScriptExecutor() },
+    runners: { declarative: runDeclarative },
   });
   return registry.invoke(instance.apiSlug, capability, input, options);
 }

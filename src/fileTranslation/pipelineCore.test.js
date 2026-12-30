@@ -324,7 +324,33 @@ describe("pipelineCore", () => {
     prepareImage.mockImplementation(
       jest.requireActual("../localAi/core/inputLimits").prepareImage
     );
-    const blob = new Blob(["image"], { type: "image/png" });
+    const png = Uint8Array.of(
+      137,
+      80,
+      78,
+      71,
+      13,
+      10,
+      26,
+      10,
+      0,
+      0,
+      0,
+      13,
+      73,
+      72,
+      68,
+      82,
+      0,
+      0,
+      1,
+      144,
+      0,
+      0,
+      1,
+      44
+    );
+    const blob = new Blob([png], { type: "image/png" });
     blob.arrayBuffer = async () => new ArrayBuffer(5);
     HTMLCanvasElement.prototype.toBlob.mockImplementation((callback) =>
       callback(blob)
@@ -358,7 +384,8 @@ describe("pipelineCore", () => {
     expect(prepareImage).toHaveBeenLastCalledWith(
       blob,
       expect.objectContaining({ maxImageEdge: expect.any(Number) }),
-      expect.anything()
+      expect.anything(),
+      { validateFile: true }
     );
   });
 
@@ -1157,6 +1184,197 @@ describe("pipelineCore", () => {
       } finally {
         warn.mockRestore();
       }
+    }
+  );
+  test.each(
+    ["all", "recognize"].flatMap((action) =>
+      ["zh-CN", "zh_CN", "ZH_cn"].flatMap((language) =>
+        ["translation-only", "bilingual", "regions"].map((shape) => [
+          action,
+          language,
+          shape,
+        ])
+      )
+    )
+  )(
+    "%s retains %s translations in %s results without invoking text translation",
+    async (action, language, shape) => {
+      invokeBackgroundPlugin.mockReturnValueOnce({
+        result: Promise.resolve({
+          format: "text",
+          ...(shape === "bilingual" && { text: "Hello" }),
+          ...(shape === "regions" && {
+            layout: {
+              regions: [
+                {
+                  id: "r1",
+                  type: "paragraph",
+                  order: 0,
+                  text: "Hello",
+                  translation: "译文",
+                  poly: [
+                    [0, 0],
+                    [10, 0],
+                    [10, 10],
+                    [0, 10],
+                  ],
+                },
+              ],
+            },
+          }),
+          translation: {
+            text: "译文",
+            targetLanguage: language,
+            format: "text",
+          },
+        }),
+        events: { async *[Symbol.asyncIterator]() {} },
+        cancel: jest.fn(),
+      });
+      const plugin = {
+        ...mockSetting.transApis.find((a) => a.apiSlug === "mock-vlm"),
+        apiSlug: "plugin",
+        provider: {
+          apiVersion: 1,
+          capabilities: {
+            parseImage: {
+              handler: "parseImage",
+              includesTranslation: true,
+              outputModes: ["complete"],
+            },
+          },
+          implementation: { kind: "declarative" },
+        },
+      };
+      const result = await executeImagePipeline({
+        action,
+        imageBlob: new Blob(["image"]),
+        setting: {
+          ...mockSetting,
+          transApis: [...mockSetting.transApis, plugin],
+        },
+        scene: {
+          recognitionService: { apiSlug: "plugin", capability: "parseImage" },
+          toLang: "zh-CN",
+          apiSlug: "mock-trans",
+        },
+      });
+      expect(result.originalText).toBe(
+        shape === "translation-only" ? "" : "Hello"
+      );
+      expect(result.translatedText).toBe("译文");
+      expect(executeFileTranslation).not.toHaveBeenCalled();
+    }
+  );
+
+  test("mismatched language falls back only when original text is available", async () => {
+    const result = await executeItemsTranslation({
+      setting: mockSetting,
+      scene: { toLang: "zh-CN", apiSlug: "mock-trans" },
+      items: [
+        { text: "Hello", translation: "你好", translationLanguage: "zh-TW" },
+        { text: "", translation: "你好", translationLanguage: "zh-TW" },
+        { text: "Legacy", translation: "旧译文" },
+      ],
+    });
+    expect(executeFileTranslation).toHaveBeenCalledTimes(1);
+    expect(executeFileTranslation.mock.calls[0][0]).toBe("Hello");
+    expect(result[0].translationLanguage).toBe("zh-CN");
+    expect(result[1].translation).toBe("");
+    expect(result[1].error).toContain("original text");
+    expect(result[2].translation).toBe("旧译文");
+  });
+
+  test("fallback translates only missing region translations", async () => {
+    const result = await executeItemsTranslation({
+      setting: mockSetting,
+      scene: { toLang: "zh-CN" },
+      items: [
+        { text: "Hello", translation: "你好", translationLanguage: "zh-CN" },
+        { text: "World", translation: "" },
+        { text: "", translation: "" },
+      ],
+    });
+    expect(executeFileTranslation).toHaveBeenCalledTimes(1);
+    expect(executeFileTranslation.mock.calls[0][0]).toBe("World");
+    expect(result[0].translation).toBe("你好");
+    expect(result[2].error).toContain("original text");
+  });
+
+  test.each(["", "mock-layout"])(
+    "structured parsing skips automatic layout for a document parser: %s",
+    async (layoutApiSlug) => {
+      const plugin = {
+        apiSlug: "plugin",
+        provider: {
+          apiVersion: 1,
+          capabilities: {
+            parseImage: {
+              handler: "parseImage",
+              includesTranslation: true,
+              includesLayout: true,
+              outputModes: ["complete"],
+            },
+          },
+          implementation: { kind: "declarative" },
+        },
+      };
+      invokeBackgroundPlugin.mockReturnValueOnce({
+        result: Promise.resolve({
+          format: "text",
+          layout: {
+            regions: [
+              {
+                id: "r1",
+                type: "paragraph",
+                order: 0,
+                text: "Hello",
+                translation: "你好",
+                poly: [
+                  [0, 0],
+                  [200, 0],
+                  [200, 100],
+                  [0, 100],
+                ],
+              },
+            ],
+          },
+        }),
+        events: { async *[Symbol.asyncIterator]() {} },
+        cancel: jest.fn(),
+      });
+      const result = await executeImagePipeline({
+        imageBlob: new Blob(["image"]),
+        setting: {
+          ...mockSetting,
+          prompts: [
+            {
+              slug: "custom-layout",
+              category: "vlm prompt",
+              protocol: "image-json",
+              userPrompt:
+                "Return original text, translation and layout regions.",
+            },
+          ],
+          transApis: [...mockSetting.transApis, plugin],
+        },
+        scene: {
+          recognitionService: { apiSlug: "plugin", capability: "parseImage" },
+          toLang: "zh-CN",
+          apiSlug: "mock-trans",
+          layoutApiSlug,
+          vlmPromptSlug: "custom-layout",
+        },
+      });
+      expect(invokeBackgroundPlugin).toHaveBeenCalledTimes(1);
+      expect(createNativeRegistry).not.toHaveBeenCalled();
+      expect(executeFileTranslation).not.toHaveBeenCalled();
+      expect(result.items[0]).toMatchObject({
+        original: "Hello",
+        translation: "你好",
+        poly: null,
+      });
+      expect(result.layout.regions[0].bbox).toEqual([0, 0, 200, 100]);
     }
   );
 });

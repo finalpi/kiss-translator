@@ -11,6 +11,8 @@ const {
   STOKEY_SETTING_BACKUP_V1_BEFORE_V2,
   STOKEY_RULES,
   STOKEY_RULES_IGNORE_MIGRATED,
+  STOKEY_RULES_KEEP_CODE_LINK_MIGRATED,
+  STOKEY_RULES_ROOT_TRANSLATE_MIGRATED,
   DEFAULT_IGNORE_SELECTOR,
   DEFAULT_KEEP_SELECTOR,
   STOKEY_SYNC,
@@ -30,8 +32,10 @@ const {
   OPT_TRANS_OPENAI,
   OPT_TRANS_TENCENT,
 } = require("../config");
+const { DEFAULT_ICON_COLOR } = require("../styles/m3");
 const {
   getSettingWithDefault,
+  normalizeStoredSetting,
   runDataMigration,
   saveEdit,
 } = require("./storage");
@@ -59,6 +63,36 @@ function loadGmStorageModule() {
 }
 
 describe("settings storage migration", () => {
+  test("defaults missing style cycles and preserves saved selection order and empty cycles", async () => {
+    const customStyles = [{ styleSlug: "mine", styleCode: "color: red" }];
+    const setting = { version: CURRENT_SETTINGS_VERSION, customStyles };
+    expect(normalizeStoredSetting(setting).styleCycle).toEqual([
+      "style_none",
+      "fuzzy",
+    ]);
+
+    const storeCycle = (styleCycle) =>
+      window.localStorage.setItem(
+        STOKEY_SETTING,
+        JSON.stringify({ ...setting, styleCycle })
+      );
+    storeCycle(["mine", "fuzzy", "missing", "mine", "style_none"]);
+    expect((await getSettingWithDefault()).styleCycle).toEqual([
+      "mine",
+      "fuzzy",
+      "style_none",
+    ]);
+    storeCycle([]);
+    expect((await getSettingWithDefault()).styleCycle).toEqual([]);
+    expect(
+      normalizeStoredSetting({
+        ...setting,
+        customStyles: [],
+        styleCycle: ["mine"],
+      }).styleCycle
+    ).toEqual([]);
+  });
+
   test("existing service instances and scene choices are not supplemented by new install defaults", async () => {
     const existing = {
       version: CURRENT_SETTINGS_VERSION,
@@ -148,7 +182,7 @@ describe("settings storage migration", () => {
       ...globalRule,
       keepSelector: DEFAULT_KEEP_SELECTOR,
       ignoreSelector:
-        ".mine, svg, address, select, option, .notranslate, [translate='no'], .MathJax_Display",
+        ".mine, svg, address, select, option, .notranslate, [translate='no']:not(html):not(body), .MathJax_Display, .katex-display, mjx-container[display='true']",
     });
     expect(migrated[1]).toEqual(site);
     expect(readStoredJson(STOKEY_RULES_IGNORE_MIGRATED)).toBe(true);
@@ -258,6 +292,63 @@ describe("settings storage migration", () => {
         expect(readStoredJson(STOKEY_RULES)[0][field]).toContain(".repaired");
       }
     );
+
+    test("removes legacy a:has(code) from global keepSelector once while preserving custom rules and later edits", async () => {
+      const site = { pattern: "example.com", keepSelector: "a:has(code)" };
+      const globalRule = {
+        pattern: "*",
+        ignoreSelector: DEFAULT_IGNORE_SELECTOR,
+        keepSelector: "code, cite, math, .math, a:has(code), .MathJax",
+      };
+      localStorage.setItem(STOKEY_RULES, JSON.stringify([globalRule, site]));
+      localStorage.setItem(STOKEY_RULES_IGNORE_MIGRATED, JSON.stringify(true));
+
+      expect(await runDataMigration()).toBe(true);
+      const migrated = readStoredJson(STOKEY_RULES);
+      expect(migrated[0].keepSelector).toBe(
+        "code, cite, math, .math, .MathJax, .katex, mjx-container"
+      );
+      expect(migrated[1]).toEqual(site);
+      expect(readStoredJson(STOKEY_RULES_KEEP_CODE_LINK_MIGRATED)).toBe(true);
+
+      // Re-adding a:has(code) manually after migration must not be undone.
+      migrated[0].keepSelector = "code, a:has(code)";
+      localStorage.setItem(STOKEY_RULES, JSON.stringify(migrated));
+      expect(await runDataMigration()).toBe(true);
+      expect(readStoredJson(STOKEY_RULES)[0].keepSelector).toBe(
+        "code, a:has(code)"
+      );
+    });
+
+    test("appends KaTeX and MathJax v3 selectors once while preserving removals and site rules", async () => {
+      const site = { pattern: "example.com", keepSelector: "code" };
+      const globalRule = {
+        pattern: "*",
+        ignoreSelector: DEFAULT_IGNORE_SELECTOR.replace(
+          ", .katex-display, mjx-container[display='true']",
+          ""
+        ),
+        keepSelector: "code, cite, math, .math, .MathJax, -.katex",
+      };
+      localStorage.setItem(STOKEY_RULES, JSON.stringify([globalRule, site]));
+      localStorage.setItem(STOKEY_RULES_IGNORE_MIGRATED, JSON.stringify(true));
+
+      expect(await runDataMigration()).toBe(true);
+      const migrated = readStoredJson(STOKEY_RULES);
+      expect(migrated[0].ignoreSelector).toContain(".katex-display");
+      expect(migrated[0].ignoreSelector).toContain(
+        "mjx-container[display='true']"
+      );
+      expect(migrated[0].keepSelector).toContain("-.katex");
+      expect(migrated[0].keepSelector).not.toContain("+.katex,");
+      expect(migrated[0].keepSelector).toContain("+mjx-container");
+      expect(migrated[1]).toEqual(site);
+
+      migrated[0].keepSelector = "code";
+      localStorage.setItem(STOKEY_RULES, JSON.stringify(migrated));
+      expect(await runDataMigration()).toBe(true);
+      expect(readStoredJson(STOKEY_RULES)[0].keepSelector).toBe("code");
+    });
   });
 
   test.each([
@@ -317,7 +408,7 @@ describe("settings storage migration", () => {
       ".repaired"
     );
     expect(readStoredJson(STOKEY_RULES)[0].ignoreSelector).toContain(
-      "[translate='no']"
+      "[translate='no']:not(html):not(body)"
     );
   });
 
@@ -368,11 +459,53 @@ describe("settings storage migration", () => {
       const migrated = await getRulesWithDefault();
       expect(
         migrated.find((rule) => rule.pattern === "*").ignoreSelector
-      ).toContain("[translate='no']");
-      if (rules) expect(migrated.slice(1)).toEqual(rules);
+      ).toContain("[translate='no']:not(html):not(body)");
+      expect(migrated.slice(1)).toEqual(rules ?? []);
       expect(readStoredJson(STOKEY_RULES_IGNORE_MIGRATED)).toBe(true);
     }
   );
+
+  test("narrows a stored global [translate='no'] to non-root elements once", async () => {
+    const site = { pattern: "example.com", ignoreSelector: "[translate='no']" };
+    const globalRule = {
+      pattern: "*",
+      ignoreSelector:
+        "svg, [translate='no'], .MathJax_Display, .katex-display, mjx-container[display='true']",
+    };
+    localStorage.setItem(STOKEY_RULES, JSON.stringify([globalRule, site]));
+    localStorage.setItem(STOKEY_RULES_IGNORE_MIGRATED, JSON.stringify(true));
+    expect(await runDataMigration()).toBe(true);
+    const migrated = readStoredJson(STOKEY_RULES);
+    expect(migrated[0].ignoreSelector).toBe(
+      "svg, [translate='no']:not(html):not(body), .MathJax_Display, .katex-display, mjx-container[display='true']"
+    );
+    expect(migrated[1]).toEqual(site);
+    expect(readStoredJson(STOKEY_RULES_ROOT_TRANSLATE_MIGRATED)).toBe(true);
+
+    // 已标记完成：用户手动改回宽选择器后不应被再次改写。
+    migrated[0].ignoreSelector = "svg, [translate='no']";
+    localStorage.setItem(STOKEY_RULES, JSON.stringify(migrated));
+    expect(await runDataMigration()).toBe(true);
+    expect(readStoredJson(STOKEY_RULES)[0].ignoreSelector).toBe(
+      "svg, [translate='no']"
+    );
+  });
+
+  test("preserves patch-mode global ignore lists during root translate migration", async () => {
+    const globalRule = {
+      pattern: "*",
+      ignoreSelector: "+svg, -[translate='no']",
+    };
+    localStorage.setItem(STOKEY_RULES, JSON.stringify([globalRule]));
+    localStorage.setItem(STOKEY_RULES_IGNORE_MIGRATED, JSON.stringify(true));
+    expect(await runDataMigration()).toBe(true);
+    // Math migration appends KaTeX selectors to patch-mode lists; the root
+    // translate migration must leave the explicit -[translate='no'] removal alone.
+    expect(readStoredJson(STOKEY_RULES)[0].ignoreSelector).toBe(
+      "+svg, -[translate='no'], +.katex-display, +mjx-container[display='true']"
+    );
+    expect(readStoredJson(STOKEY_RULES_ROOT_TRANSLATE_MIGRATED)).toBe(true);
+  });
 
   test("rolls back rule changes if the completion marker fails, then retries", async () => {
     const rules = [{ pattern: "*", ignoreSelector: ".mine" }];
@@ -553,16 +686,13 @@ describe("settings storage migration", () => {
             },
           },
         });
-        if (persist) {
-          expect(setItem).toHaveBeenCalled();
-          setItem.mockClear();
-          await runDataMigration();
-          expect(setItem).not.toHaveBeenCalled();
-          expect(readStoredJson(STOKEY_SETTING)).toEqual(setting);
-        } else {
-          expect(setItem).not.toHaveBeenCalled();
-          expect(window.localStorage.getItem(STOKEY_SETTING)).toBe(serialized);
-        }
+        expect(setItem.mock.calls.length > 0).toBe(persist);
+        setItem.mockClear();
+        if (persist) await runDataMigration();
+        expect(setItem).not.toHaveBeenCalled();
+        expect(window.localStorage.getItem(STOKEY_SETTING)).toBe(
+          persist ? JSON.stringify(setting) : serialized
+        );
       } finally {
         setItem.mockRestore();
       }
@@ -603,7 +733,7 @@ describe("settings storage migration", () => {
   );
 
   test("fills in new mouse hover hold defaults without overriding stored choices", async () => {
-    // 旧版本升级上来的设置：mouseHoverSetting 里没有本轮新增的键
+    // 旧版本升级上来的设置：mouseHoverSetting 里没有新增的悬停键
     window.localStorage.setItem(
       STOKEY_SETTING,
       JSON.stringify({
@@ -767,9 +897,13 @@ describe("settings storage migration", () => {
     ]);
   });
 
-  test.each([1, SETTINGS_VERSION_V2, SETTINGS_VERSION_V3])(
-    "preserves saved service activation choices from settings version %p",
-    async (version) => {
+  test.each(
+    [1, SETTINGS_VERSION_V2, SETTINGS_VERSION_V3].flatMap((version) =>
+      [false, true].map((hasLocal) => [version, hasLocal])
+    )
+  )(
+    "preserves saved service activation choices from settings version %p (saved LocalAI: %p)",
+    async (version, hasLocal) => {
       const savedApis = [
         {
           ...DEFAULT_API_LIST.find((api) => api.apiType === OPT_TRANS_OPENAI),
@@ -789,7 +923,22 @@ describe("settings storage migration", () => {
           apiType: OPT_TRANS_TENCENT,
         },
       ];
-      const storedSetting = { version, transApis: savedApis };
+      if (hasLocal)
+        savedApis.push({
+          apiSlug: "my-local",
+          apiType: "LocalAI",
+          modelRef: "hy-mt2-1.8b",
+          device: "wasm",
+          isDisabled: false,
+        });
+      const fileTranslateSetting = {
+        pdf: { apiSlug: hasLocal ? "my-local" : "legacy-tencent" },
+      };
+      const storedSetting = {
+        version,
+        transApis: savedApis,
+        fileTranslateSetting,
+      };
       window.localStorage.setItem(
         STOKEY_SETTING,
         JSON.stringify(storedSetting)
@@ -797,8 +946,17 @@ describe("settings storage migration", () => {
 
       const setting = await getSettingWithDefault();
 
-      expect(setting.transApis).toHaveLength(
-        version < SETTINGS_VERSION_V4 ? savedApis.length + 2 : savedApis.length
+      const expectedTypes = [
+        ...savedApis.map((api) => api.apiType),
+        "SystemTTS",
+      ];
+      if (!hasLocal && process.env.REACT_APP_LITE !== "true")
+        expectedTypes.push("LocalAI");
+      expect(setting.transApis.map((api) => api.apiType)).toEqual(
+        expectedTypes
+      );
+      expect(setting.fileTranslateSetting.pdf.apiSlug).toBe(
+        fileTranslateSetting.pdf.apiSlug
       );
       savedApis.forEach((savedApi, index) => {
         const loadedApi = setting.transApis[index];
@@ -809,15 +967,22 @@ describe("settings storage migration", () => {
           "isDisabled",
           "sortOrder",
           "key",
+          "modelRef",
+          "device",
         ].forEach((field) => {
-          if (Object.prototype.hasOwnProperty.call(savedApi, field)) {
-            expect(loadedApi).toHaveProperty(field, savedApi[field]);
-          } else {
-            expect(loadedApi).not.toHaveProperty(field);
-          }
+          expect(Object.hasOwn(loadedApi, field)).toBe(
+            Object.hasOwn(savedApi, field)
+          );
+          expect(loadedApi[field]).toEqual(savedApi[field]);
         });
       });
       expect(readStoredJson(STOKEY_SETTING)).toEqual(storedSetting);
+      await expect(runDataMigration()).resolves.toBe(true);
+      const persisted = readStoredJson(STOKEY_SETTING);
+      expect(persisted.version).toBe(CURRENT_SETTINGS_VERSION);
+      expect(await getSettingWithDefault()).toEqual(setting);
+      await expect(runDataMigration()).resolves.toBe(true);
+      expect(readStoredJson(STOKEY_SETTING)).toEqual(persisted);
     }
   );
 
@@ -937,5 +1102,78 @@ describe("settings storage migration", () => {
     expect(globalThis.GM_getValue).toHaveBeenCalledWith("legacy-gm-key");
     expect(globalThis.GM_deleteValue).toHaveBeenCalledWith("legacy-gm-key");
     expect(stored.has("legacy-gm-key")).toBe(false);
+  });
+});
+
+describe("stored icon appearance normalization", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  test("missing icon appearance keys resolve to the lucide defaults", () => {
+    const normalized = normalizeStoredSetting({
+      version: CURRENT_SETTINGS_VERSION,
+    });
+    expect(normalized.iconStyle).toBe("lucide");
+    expect(normalized.iconColor).toBe(DEFAULT_ICON_COLOR);
+  });
+
+  test("invalid iconStyle and iconColor values fall back to the lucide defaults", () => {
+    const normalized = normalizeStoredSetting({
+      version: CURRENT_SETTINGS_VERSION,
+      iconStyle: "nope",
+      iconColor: "nope",
+    });
+    expect(normalized.iconStyle).toBe("lucide");
+    expect(normalized.iconColor).toBe(DEFAULT_ICON_COLOR);
+  });
+
+  test("legacy stored md3 migrates to the lucide default", () => {
+    const normalized = normalizeStoredSetting({
+      version: CURRENT_SETTINGS_VERSION,
+      iconStyle: "md3",
+    });
+    expect(normalized.iconStyle).toBe("lucide");
+  });
+
+  test("keeps the previous lake blue default and canonicalizes its hex", () => {
+    const normalized = normalizeStoredSetting({
+      version: CURRENT_SETTINGS_VERSION,
+      iconStyle: "mui",
+      iconColor: " #90B2BA ",
+    });
+    expect(normalized.iconStyle).toBe("mui");
+    expect(normalized.iconColor).toBe("#90b2ba");
+  });
+
+  test("keeps a saved soft KISS Blue selection", async () => {
+    window.localStorage.setItem(
+      STOKEY_SETTING,
+      JSON.stringify({
+        version: CURRENT_SETTINGS_VERSION,
+        iconColor: "#90a9ba",
+      })
+    );
+    const setting = await getSettingWithDefault();
+    expect(setting.iconColor).toBe("#90a9ba");
+  });
+
+  test("storage reads normalize the persisted icon appearance", async () => {
+    window.localStorage.setItem(
+      STOKEY_SETTING,
+      JSON.stringify({
+        version: CURRENT_SETTINGS_VERSION,
+        iconStyle: "",
+        iconColor: "#fff",
+      })
+    );
+    const setting = await getSettingWithDefault();
+    expect(setting.iconStyle).toBe("lucide");
+    expect(setting.iconColor).toBe(DEFAULT_ICON_COLOR);
+  });
+
+  test("a null stored setting resolves to the lucide defaults", () => {
+    const normalized = normalizeStoredSetting(null);
+    expect(normalized.iconStyle).toBe("lucide");
   });
 });

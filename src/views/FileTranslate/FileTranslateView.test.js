@@ -2,13 +2,49 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import * as fflate from "fflate";
+import { createTheme, ThemeProvider } from "@mui/material/styles";
 import FileTranslatePage from "./index";
+jest.mock("../../fileTranslation/imageDimensions", () => ({
+  imageDecodePlan: async () => ({ resize: false }),
+}));
+
+// Full-page mounts run long act() sequences; parallel workers exceed the 5 s default.
+jest.setTimeout(15000);
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+const pngHeader = Uint8Array.of(
+  137,
+  80,
+  78,
+  71,
+  13,
+  10,
+  26,
+  10,
+  0,
+  0,
+  0,
+  13,
+  73,
+  72,
+  68,
+  82,
+  0,
+  0,
+  0,
+  10,
+  0,
+  0,
+  0,
+  10
+);
 const originalResizeObserver = globalThis.ResizeObserver;
 let mockConnected = true;
 let mockOnlineLanguage = "zh";
 let mockPdfStateOverrides = {};
+let mockVisualSignatures;
+let mockTerminologySignatures;
+const mockWaitForSceneSave = jest.fn();
 const mockAnalyzeLayout = jest.fn().mockResolvedValue({ regions: [] });
 beforeAll(() => {
   globalThis.ResizeObserver = class {
@@ -34,14 +70,18 @@ jest.mock("./State", () => ({
     const i18n = require("../../hooks/I18n").useI18n();
     return {
       context: {
+        features: { structuredImageResults: true },
+        visualSignatures: mockVisualSignatures,
+        terminologySignatures: mockTerminologySignatures,
         scenes: setting.fileTranslateSetting,
         services: setting.transApis,
         prompts: require("../../hooks/Prompt").usePromptList().prompts,
         styles: [],
-        models: [],
+        models: [{ id: "pp-doclayout-v3-onnx", state: "installed" }],
         ocrModels: ops.ALL_OCR_MODELS || ops.OCR_GROUPS,
       },
       connected: mockConnected,
+      waitForSceneSave: mockWaitForSceneSave,
       i18n,
       uiLang: "zh",
       allTextStyles: require("../../hooks/CustomStyles").useAllTextStyles()
@@ -112,7 +152,7 @@ const mockSetting = {
       apiType: "Plugin",
       provider: {
         apiVersion: 1,
-        implementation: { kind: "script", entry: "layout.js" },
+        implementation: { kind: "declarative", entry: "layout.js" },
         capabilities: {
           analyzeLayout: { handler: "layout", coordinates: true },
         },
@@ -288,7 +328,7 @@ describe("FileTranslatePage (M2 UI)", () => {
       try {
         await act(async () => root.render(<FileTranslatePage />));
         expect(container.textContent).toContain(
-          "本地翻译模型：本地模型未下载或下载不完整"
+          "hy-mt2-1.8b：本地模型未下载或下载不完整"
         );
         const button = [...container.querySelectorAll("button")].find(
           (item) => item.textContent === "下载模型"
@@ -509,6 +549,48 @@ describe("FileTranslatePage (M2 UI)", () => {
       }
     );
 
+    test("manual text requires nonblank input and imports the original as TXT", async () => {
+      const lib = require("../../libs/fileTranslate");
+      lib.translateTxt
+        .mockReset()
+        .mockResolvedValue({ text: "translated", comparisons: [] });
+      await act(async () => root.render(<FileTranslatePage />));
+      await act(async () => button("粘贴文件或文本").click());
+      const dialog = document.querySelector('[role="dialog"]');
+      const area = dialog.querySelector("textarea");
+      const importButton = [...dialog.querySelectorAll("button")].find(
+        (item) => item.textContent === "导入文本"
+      );
+      const setValue = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value"
+      ).set;
+      const typeText = (value) =>
+        act(async () => {
+          setValue.call(area, value);
+          area.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+
+      expect(importButton.disabled).toBe(true);
+      await typeText("  \n\t");
+      expect(importButton.disabled).toBe(true);
+      const text = "  hello\nworld  ";
+      await typeText(text);
+      expect(importButton.disabled).toBe(false);
+      await act(async () => {
+        importButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(container.textContent).toContain("输入文本.txt");
+      expect(
+        container.querySelector('[aria-label="文本格式"][role="combobox"]')
+          .textContent
+      ).toBe("TXT");
+      expect(lib.translateTxt).not.toHaveBeenCalled();
+      await act(async () => button("一键翻译").click());
+      expect(lib.translateTxt.mock.calls[0][0]).toBe(text);
+    });
+
     test("invalid and empty paste keep the current document and results", async () => {
       const lib = require("../../libs/fileTranslate");
       lib.translateTxt
@@ -571,7 +653,7 @@ describe("FileTranslatePage (M2 UI)", () => {
           items: [
             {
               kind: "file",
-              getAsFile: () => new File(["image"], "", { type: "image/png" }),
+              getAsFile: () => new File([pngHeader], "", { type: "image/png" }),
             },
           ],
         });
@@ -720,6 +802,94 @@ describe("FileTranslatePage (M2 UI)", () => {
       expect(lib.splitMarkdownBlocks).toHaveBeenCalledWith("# New source");
     });
 
+    test("replacing Markdown drops queued progress and late errors while the next file translates", async () => {
+      const {
+        translateMarkdown,
+        translateTxt,
+      } = require("../../libs/fileTranslate");
+      let rejectOld;
+      let finishNew;
+      translateMarkdown.mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectOld = reject;
+        })
+      );
+      translateTxt.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishNew = resolve;
+        })
+      );
+      await act(async () => root.render(<FileTranslatePage />));
+      await upload("old.md");
+      await act(async () => button("一键翻译").click());
+      const [, , , oldSignal, report] = translateMarkdown.mock.calls.at(-1);
+
+      jest.useFakeTimers();
+      try {
+        report(1, 2, { index: 0, target: "old progress" });
+        await upload("new.txt");
+        await act(async () => button("一键翻译").click());
+        expect(oldSignal.aborted).toBe(true);
+        act(() => jest.advanceTimersByTime(60));
+        expect(container.textContent).not.toContain("old progress");
+        await act(async () => rejectOld(new Error("old failure")));
+        expect(container.textContent).not.toContain("old failure");
+        expect(button("取消")).toBeDefined();
+        await act(async () =>
+          finishNew({ text: "new result", comparisons: [] })
+        );
+        expect(container.textContent).toContain("new result");
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    test("cancelling TXT keeps only progress received before cancellation", async () => {
+      const { translateTxt } = require("../../libs/fileTranslate");
+      let finish;
+      translateTxt.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+      );
+      await act(async () => root.render(<FileTranslatePage />));
+      await upload("partial.txt");
+      await act(async () => button("一键翻译").click());
+      const [, , , signal, report] = translateTxt.mock.calls.at(-1);
+      await act(async () => {
+        report(1, 2, { index: 0, target: "kept row" });
+        button("取消").click();
+        report(2, 2, { index: 1, target: "late row" });
+        finish({ text: "late result", comparisons: [] });
+      });
+      expect(signal.aborted).toBe(true);
+      expect(container.textContent).toContain("kept row");
+      expect(container.textContent).not.toContain("late row");
+      expect(container.textContent).not.toContain("late result");
+      expect(button("取消")).toBeUndefined();
+    });
+
+    test("a completed TXT task ignores progress arriving after the final result", async () => {
+      const { translateTxt } = require("../../libs/fileTranslate");
+      translateTxt.mockResolvedValueOnce({
+        text: "final result",
+        comparisons: [],
+      });
+      await act(async () => root.render(<FileTranslatePage />));
+      await upload("done.txt");
+      await act(async () => button("一键翻译").click());
+      const report = translateTxt.mock.calls.at(-1)[4];
+      jest.useFakeTimers();
+      try {
+        report(1, 1, { index: 0, target: "late progress" });
+        act(() => jest.advanceTimersByTime(60));
+        expect(container.textContent).toContain("final result");
+        expect(container.textContent).not.toContain("late progress");
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     test("Markdown source preview alone does not require clearing confirmation", async () => {
       const lib = require("../../libs/fileTranslate");
       lib.splitMarkdownBlocks.mockReturnValue([{ source: "# Original" }]);
@@ -732,6 +902,40 @@ describe("FileTranslatePage (M2 UI)", () => {
         container.querySelector('[aria-label="文本格式"][role="combobox"]')
           .textContent
       ).toBe("TXT");
+    });
+
+    test("large Markdown renders the original before any translation", async () => {
+      const lib = require("../../libs/fileTranslate");
+      const content = "# First heading\n\n" + "A paragraph.\n\n".repeat(20000);
+      const file = new File([content], "large.md", { type: "text/markdown" });
+      const bytes = new TextEncoder().encode(content);
+      file.slice = (start, end) => ({
+        arrayBuffer: async () => bytes.slice(start, end).buffer,
+      });
+      const split = jest.spyOn(lib, "splitMarkdownBlocks");
+      const render = jest.spyOn(lib, "renderMarkdownBlocksToHtml");
+      const previousSplit = split.getMockImplementation();
+      const previousRender = render.getMockImplementation();
+      split.mockImplementation((text) => [{ text }]);
+      render.mockImplementation((blocks, { mode }) =>
+        mode === "source" && blocks[0].text.startsWith("# First heading")
+          ? "<h1>First heading</h1>"
+          : ""
+      );
+      try {
+        await act(async () => root.render(<FileTranslatePage />));
+        await act(async () => {
+          const input = container.querySelector('input[type="file"]');
+          Object.defineProperty(input, "files", { value: [file] });
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        expect(container.querySelector("section h1")?.textContent).toBe(
+          "First heading"
+        );
+      } finally {
+        split.mockImplementation(previousSplit);
+        render.mockImplementation(previousRender);
+      }
     });
 
     test("format switching is disabled during translation", async () => {
@@ -996,7 +1200,7 @@ describe("FileTranslatePage (M2 UI)", () => {
       const input = container.querySelector('input[type="file"]');
       await act(async () => {
         Object.defineProperty(input, "files", {
-          value: [new File(["image"], "sample.png", { type: "image/png" })],
+          value: [new File([pngHeader], "sample.png", { type: "image/png" })],
           configurable: true,
         });
         input.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1006,10 +1210,17 @@ describe("FileTranslatePage (M2 UI)", () => {
           .find((button) => button.textContent.includes("一键翻译"))
           .click()
       );
-      expect(pending).toHaveLength(51);
+      expect(pending).toHaveLength(32);
       expect(synthesizeTranslatedImage).not.toHaveBeenCalled();
       await act(async () =>
         [...pending]
+          .reverse()
+          .forEach(({ text, resolve }) => resolve(`译${text}`))
+      );
+      expect(pending).toHaveLength(51);
+      await act(async () =>
+        pending
+          .slice(32)
           .reverse()
           .forEach(({ text, resolve }) => resolve(`译${text}`))
       );
@@ -1042,7 +1253,7 @@ describe("FileTranslatePage (M2 UI)", () => {
       [100, 60],
       [10, 60],
     ];
-    let originalCreate, originalRevoke;
+    let originalCreate, originalRevoke, originalLayoutSlug;
     const button = (label) =>
       [...container.querySelectorAll("button")].find(
         (item) => item.textContent === label
@@ -1051,7 +1262,7 @@ describe("FileTranslatePage (M2 UI)", () => {
       await act(async () => {
         const input = container.querySelector('input[type="file"]');
         Object.defineProperty(input, "files", {
-          value: [new File(["image"], name, { type: "image/png" })],
+          value: [new File([pngHeader], name, { type: "image/png" })],
           configurable: true,
         });
         input.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1079,6 +1290,8 @@ describe("FileTranslatePage (M2 UI)", () => {
     };
     const regions = () => [...container.querySelectorAll("polygon")];
     beforeEach(async () => {
+      originalLayoutSlug = mockSetting.fileTranslateSetting.image.layoutApiSlug;
+      mockSetting.fileTranslateSetting.image.layoutApiSlug = "local-layout";
       originalCreate = URL.createObjectURL;
       originalRevoke = URL.revokeObjectURL;
       URL.createObjectURL = jest.fn(() => "blob:stage-test");
@@ -1108,6 +1321,283 @@ describe("FileTranslatePage (M2 UI)", () => {
       await act(async () => root.render(<FileTranslatePage />));
       await upload();
     };
+    test("waits for the saved image scene before recognition", async () => {
+      let finishSave;
+      mockWaitForSceneSave.mockReturnValueOnce(
+        new Promise((resolve) => (finishSave = resolve))
+      );
+      await setup();
+      await step("布局与识别");
+      expect(mockWaitForSceneSave).toHaveBeenLastCalledWith(
+        "image",
+        expect.any(AbortSignal)
+      );
+      expect(ops.recognizeFileImage).not.toHaveBeenCalled();
+      await act(async () => finishSave());
+      expect(ops.recognizeFileImage).toHaveBeenCalledTimes(1);
+    });
+
+    test("uses the saved image snapshot and keeps recognition through its context refresh", async () => {
+      const previousScenes = mockSetting.fileTranslateSetting;
+      mockSetting.fileTranslateSetting.image.layoutApiSlug = "";
+      mockVisualSignatures = { image: "before-save" };
+      mockTerminologySignatures = { image: "before-save-text" };
+      let finishRecognition;
+      ops.recognizeFileImage.mockReturnValueOnce(
+        new Promise((resolve) => (finishRecognition = resolve))
+      );
+      const saved = {
+        scenes: {
+          ...previousScenes,
+          image: { ...previousScenes.image, toLang: "ja" },
+        },
+        services: mockSetting.transApis,
+        features: { structuredImageResults: true },
+        visualSignatures: { image: "saved" },
+        terminologySignatures: { image: "saved-text" },
+      };
+      mockWaitForSceneSave.mockResolvedValueOnce(saved);
+      try {
+        await setup();
+        await act(async () => button("一键翻译").click());
+        expect(ops.recognizeFileImage).toHaveBeenCalledTimes(1);
+        mockSetting.fileTranslateSetting = saved.scenes;
+        mockVisualSignatures = saved.visualSignatures;
+        mockTerminologySignatures = saved.terminologySignatures;
+        await act(async () => root.render(<FileTranslatePage />));
+        await act(async () =>
+          finishRecognition({
+            items: [
+              {
+                text: "",
+                translation: "已保存术语的译文",
+                translationLanguage: "ja",
+                translationFromImage: true,
+                poly: null,
+              },
+              { text: "Missing", poly: null },
+            ],
+          })
+        );
+        expect(container.textContent).toContain("已保存术语的译文");
+        expect(lib.translateFileText).toHaveBeenCalledTimes(1);
+        expect(lib.translateFileText.mock.calls[0].slice(0, 2)).toEqual([
+          "Missing",
+          expect.objectContaining({ toLang: "ja" }),
+        ]);
+        mockVisualSignatures = { image: "later-edit" };
+        await act(async () => root.render(<FileTranslatePage />));
+        expect(container.textContent).not.toContain("已保存术语的译文");
+      } finally {
+        mockSetting.fileTranslateSetting = previousScenes;
+        mockVisualSignatures = undefined;
+        mockTerminologySignatures = undefined;
+      }
+    });
+
+    test("refresh keeps selection on the same visual region with duplicate text", async () => {
+      mockSetting.fileTranslateSetting.image.layoutApiSlug = "";
+      ops.recognizeFileImage.mockResolvedValue({
+        items: [
+          { text: "repeated", regionPoly: poly },
+          { text: "repeated", regionPoly: poly.map(([x, y]) => [x + 90, y]) },
+        ],
+      });
+      await setup();
+      await step("识别文本");
+      await measurePreview();
+      await act(async () =>
+        regions()[0].dispatchEvent(new MouseEvent("click", { bubbles: true }))
+      );
+      await act(async () =>
+        [...container.querySelectorAll('input[type="checkbox"]')]
+          .find((input) =>
+            input.closest("label")?.textContent.includes("忽略缓存")
+          )
+          .click()
+      );
+      await act(async () => button("一键翻译").click());
+      expect(ops.recognizeFileImage).toHaveBeenCalledTimes(2);
+      expect(lib.translateFileText).toHaveBeenCalledTimes(1);
+      expect(
+        regions().map((item) => item.getAttribute("aria-pressed"))
+      ).toEqual(["false", "true"]);
+    });
+    test.each(["translation-only", "bilingual", "partial"])(
+      "reuses structured image translations: %s",
+      async (shape) => {
+        mockSetting.fileTranslateSetting.image.layoutApiSlug = "";
+        await setup();
+        ops.recognizeFileImage.mockResolvedValueOnce({
+          format: "text",
+          items: [
+            {
+              text: shape === "translation-only" ? "" : "Original",
+              translation: "模型译文",
+              translationLanguage: "ZH_cn",
+              translationFromImage: true,
+              poly: null,
+            },
+            ...(shape === "partial"
+              ? [{ text: "Missing", translation: "", poly: null }]
+              : []),
+          ],
+        });
+        await act(async () => button("一键翻译").click());
+        expect(mockAnalyzeLayout).not.toHaveBeenCalled();
+        expect(lib.translateFileText).toHaveBeenCalledTimes(
+          shape === "partial" ? 1 : 0
+        );
+        expect(container.textContent).toContain("模型译文");
+        expect(ops.recognizeFileImage).toHaveBeenCalledTimes(1);
+        expect(lib.synthesizeTranslatedImage).not.toHaveBeenCalled();
+        const source = [...container.querySelectorAll("button")].find(
+          (node) => node.textContent === "原文"
+        );
+        expect(source.disabled).toBe(shape === "translation-only");
+      }
+    );
+    test("stable region IDs preserve selections when original text is repeated", async () => {
+      mockSetting.fileTranslateSetting.image.layoutApiSlug = "";
+      await setup();
+      ops.recognizeFileImage.mockResolvedValue({
+        items: [
+          {
+            id: "first",
+            text: "Repeated",
+            translation: "第一处",
+            translationLanguage: "zh-CN",
+            translationFromImage: true,
+            poly: null,
+            regionPoly: [
+              [0, 0],
+              [90, 0],
+              [90, 40],
+              [0, 40],
+            ],
+          },
+          {
+            id: "second",
+            text: "Repeated",
+            translation: "第二处",
+            translationLanguage: "zh-CN",
+            translationFromImage: true,
+            poly: null,
+            regionPoly: [
+              [100, 0],
+              [190, 0],
+              [190, 40],
+              [100, 40],
+            ],
+          },
+        ],
+      });
+      await act(async () => button("一键翻译").click());
+      await measurePreview();
+      await act(async () =>
+        regions()[0].dispatchEvent(new MouseEvent("click", { bubbles: true }))
+      );
+      const cache = [
+        ...container.querySelectorAll('input[type="checkbox"]'),
+      ].find((input) =>
+        input.closest("label")?.textContent.includes("忽略缓存")
+      );
+      await act(async () => cache.click());
+      await act(async () => button("一键翻译").click());
+      expect(
+        regions().map((node) => node.getAttribute("aria-pressed"))
+      ).toEqual(["false", "true"]);
+      expect(ops.recognizeFileImage).toHaveBeenCalledTimes(2);
+      expect(lib.translateFileText).not.toHaveBeenCalled();
+    });
+    test("fallback changes preserve image translations and reuse recognition", async () => {
+      const previous = mockSetting.fileTranslateSetting;
+      try {
+        mockSetting.fileTranslateSetting.image.layoutApiSlug = "";
+        await setup();
+        ops.recognizeFileImage.mockResolvedValueOnce({
+          items: [
+            {
+              text: "Original",
+              translation: "模型译文",
+              translationLanguage: "zh_CN",
+              translationFromImage: true,
+            },
+            { text: "Missing" },
+          ],
+        });
+        await act(async () => button("一键翻译").click());
+        mockSetting.fileTranslateSetting = {
+          ...previous,
+          image: { ...previous.image, apiSlug: "changed-fallback" },
+        };
+        await act(async () => root.render(<FileTranslatePage />));
+        expect(container.textContent).toContain("模型译文");
+        expect(container.textContent).not.toContain("translated block");
+        await step("翻译文本");
+        expect(ops.recognizeFileImage).toHaveBeenCalledTimes(1);
+        expect(lib.translateFileText).toHaveBeenCalledTimes(2);
+        expect(lib.translateFileText.mock.calls.map((call) => call[0])).toEqual(
+          ["Missing", "Missing"]
+        );
+        expect(container.textContent).toContain("模型译文");
+      } finally {
+        mockSetting.fileTranslateSetting = previous;
+      }
+    });
+    test("changing target language discards image translations before the next recognition", async () => {
+      const previous = mockSetting.fileTranslateSetting;
+      try {
+        const image = { ...previous.image, layoutApiSlug: "" };
+        mockSetting.fileTranslateSetting = { ...previous, image };
+        await setup();
+        ops.recognizeFileImage.mockResolvedValueOnce({
+          items: [
+            {
+              text: "Original",
+              translation: "旧译文",
+              translationLanguage: "zh-CN",
+              translationFromImage: true,
+            },
+          ],
+        });
+        await act(async () => button("一键翻译").click());
+        expect(container.textContent).toContain("旧译文");
+        mockSetting.fileTranslateSetting = {
+          ...previous,
+          image: { ...image, toLang: "ja" },
+        };
+        await act(async () => root.render(<FileTranslatePage />));
+        expect(container.textContent).not.toContain("旧译文");
+        await act(async () => button("一键翻译").click());
+        expect(ops.recognizeFileImage).toHaveBeenCalledTimes(2);
+        expect(lib.translateFileText).toHaveBeenCalledTimes(1);
+        expect(lib.translateFileText.mock.calls[0][1].toLang).toBe("ja");
+      } finally {
+        mockSetting.fileTranslateSetting = previous;
+      }
+    });
+    test("recognize-only retains image translations without filling missing content", async () => {
+      mockSetting.fileTranslateSetting.image.layoutApiSlug = "";
+      await setup();
+      ops.recognizeFileImage.mockResolvedValueOnce({
+        format: "text",
+        items: [
+          {
+            text: "Original",
+            translation: "已有译文",
+            translationLanguage: "zh-CN",
+            translationFromImage: true,
+          },
+          { text: "Missing" },
+        ],
+      });
+      await step("识别文本");
+      expect(lib.translateFileText).not.toHaveBeenCalled();
+      await step("翻译文本");
+      expect(lib.translateFileText).toHaveBeenCalledTimes(1);
+      expect(lib.translateFileText.mock.calls[0][0]).toBe("Missing");
+    });
     test.each([true, false])(
       "image recognition label and prerequisite match layout availability: %s",
       async (available) => {
@@ -1201,6 +1691,11 @@ describe("FileTranslatePage (M2 UI)", () => {
       mockSetting.transApis.pop();
       URL.createObjectURL = originalCreate;
       URL.revokeObjectURL = originalRevoke;
+      if (originalLayoutSlug === undefined)
+        delete mockSetting.fileTranslateSetting.image.layoutApiSlug;
+      else
+        mockSetting.fileTranslateSetting.image.layoutApiSlug =
+          originalLayoutSlug;
     });
     test("switching image layout services saves only the service and invalidates recognition", async () => {
       const savedScenes = mockSetting.fileTranslateSetting;
@@ -1236,8 +1731,46 @@ describe("FileTranslatePage (M2 UI)", () => {
         mockSetting.fileTranslateSetting = savedScenes;
       }
     });
+    test("a document parser skips separate layout and its result survives layout setting changes", async () => {
+      const saved = mockSetting.fileTranslateSetting;
+      const service = mockSetting.transApis.at(-1);
+      service.recognitionFeatures.parseImage = { includesLayout: true };
+      mockSetting.fileTranslateSetting = {
+        ...saved,
+        image: {
+          ...saved.image,
+          recognitionService: {
+            apiSlug: service.apiSlug,
+            capability: "parseImage",
+          },
+        },
+      };
+      mockAnalyzeLayout.mockClear();
+      try {
+        await setup();
+        expect(container.textContent).toContain("整图识别将跳过独立版面服务");
+        await step("布局与识别");
+        expect(mockAnalyzeLayout).not.toHaveBeenCalled();
+        expect(ops.recognizeFileImage).toHaveBeenCalledTimes(1);
+
+        mockSetting.fileTranslateSetting = {
+          ...mockSetting.fileTranslateSetting,
+          image: {
+            ...mockSetting.fileTranslateSetting.image,
+            layoutApiSlug: "gpu-layout",
+          },
+        };
+        await act(async () => root.render(<FileTranslatePage />));
+        await step("翻译文本");
+        expect(lib.translateFileText).toHaveBeenCalledTimes(1);
+        expect(ops.recognizeFileImage).toHaveBeenCalledTimes(1);
+        expect(mockAnalyzeLayout).not.toHaveBeenCalled();
+      } finally {
+        mockSetting.fileTranslateSetting = saved;
+      }
+    });
     test.each(["toLang", "apiSlug", "promptSlug", "service"])(
-      "image translation invalidates %s changes without repeating OCR",
+      "image translation invalidates %s changes with independent parsing cache",
       async (field) => {
         await setup();
         await step("布局与识别");
@@ -1264,9 +1797,12 @@ describe("FileTranslatePage (M2 UI)", () => {
               },
             };
           await act(async () => root.render(<FileTranslatePage />));
+          if (field === "toLang") await step("布局与识别");
           await step("翻译文本");
           expect(lib.translateFileText).toHaveBeenCalledTimes(2);
-          expect(ops.recognizeFileImage).toHaveBeenCalledTimes(1);
+          expect(ops.recognizeFileImage).toHaveBeenCalledTimes(
+            field === "toLang" ? 2 : 1
+          );
           expect(lib.translateFileText.mock.calls.at(-1)[0]).toBe(
             "source block"
           );
@@ -1767,6 +2303,25 @@ describe("FileTranslatePage (M2 UI)", () => {
     });
   });
 
+  test("dropzone upload icon uses theme primary color at rest", async () => {
+    await act(async () => {
+      root.render(
+        <ThemeProvider
+          theme={createTheme({ palette: { primary: { main: "#0B57D0" } } })}
+        >
+          <FileTranslatePage />
+        </ThemeProvider>
+      );
+    });
+    const icon = container.querySelector(
+      '[data-testid="CloudUploadRoundedIcon"]'
+    );
+    expect(icon).not.toBeNull();
+    // 行为断言：直接读 emotion sx 注入后的计算色，随主题 primary.main 流动；
+    // 比 CSSOM 规则扫描更忠实——重构到等价 token 形态不会假红。
+    expect(getComputedStyle(icon).color).toBe("rgb(11, 87, 208)");
+  });
+
   test("renders with M2 root container and outlined inputs", async () => {
     await act(async () => {
       root.render(<FileTranslatePage />);
@@ -1932,12 +2487,15 @@ describe("FileTranslatePage (M2 UI)", () => {
     // 模拟启动试译当前章节
     let oldSignal;
     let oldProgressCallback;
+    let finishOld;
     const { translateEpubChapter } = require("../../libs/fileTranslate");
     translateEpubChapter.mockImplementationOnce(
       (path, filesMap, scene, setting, signal, onProgress) => {
         oldSignal = signal;
         oldProgressCallback = onProgress;
-        return new Promise(() => {}); // 挂起未完成
+        return new Promise((resolve) => {
+          finishOld = resolve;
+        });
       }
     );
 
@@ -1981,14 +2539,35 @@ describe("FileTranslatePage (M2 UI)", () => {
     expect(oldSignal.aborted).toBe(true);
     expect(container.textContent).toContain("Book Two");
 
-    // 2. 如果旧任务滞后的进度回调尝试触发写入旧书内容，验证其被拦截，不污染新书页面
+    // Both books use the same chapter path, so the path alone cannot identify the task.
+    let finishNew;
+    translateEpubChapter.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishNew = resolve;
+      })
+    );
+    const newButton = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "试译当前章节"
+    );
+    await act(async () => newButton.click());
+    const newProgress = translateEpubChapter.mock.calls.at(-1)[5];
+    await act(async () => {
+      newProgress(1, 2, { partialBilingualHtml: "<p>New preview</p>" });
+    });
     await act(async () => {
       oldProgressCallback?.(1, 1, {
         partialBilingualHtml: "<p>旧书残余译文</p>",
       });
+      finishOld({ bilingualHtml: "<p>Old result</p>" });
     });
 
     expect(container.textContent).not.toContain("旧书残余译文");
+    expect(container.textContent).not.toContain("Old result");
+    expect(container.textContent).toContain("New preview");
+    expect(newButton.disabled).toBe(true);
+    await act(async () => finishNew({ bilingualHtml: "<p>New result</p>" }));
+    expect(container.textContent).toContain("New result");
+    expect(newButton.disabled).toBe(false);
   });
 
   test("较早选入但读取慢的 EPUB 绝不覆盖较晚选入的书，且旧错误被静默丢弃（修复 selectFile 乱序竞态）", async () => {
@@ -2475,19 +3054,15 @@ describe("FileTranslatePage (M2 UI)", () => {
     expect(container.textContent).not.toContain("旧译文");
   });
 
-  test("试译章节中途出错或取消后，章节状态收敛为 idle 且清空半成品译文（第二轮修复问题 3）", async () => {
+  const startChapterTrial = async () => {
     const { translateEpubChapter } = require("../../libs/fileTranslate");
-    let progressCb;
+    let resolveTask;
     let rejectTask;
-    const taskPromise = new Promise((_, reject) => {
-      rejectTask = reject;
-    });
-
-    translateEpubChapter.mockImplementationOnce(
-      (path, filesMap, scene, setting, signal, onProgress) => {
-        progressCb = onProgress;
-        return taskPromise;
-      }
+    translateEpubChapter.mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        resolveTask = resolve;
+        rejectTask = reject;
+      })
     );
 
     const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
@@ -2529,8 +3104,9 @@ describe("FileTranslatePage (M2 UI)", () => {
     });
 
     // 模拟流式写入了半截未完成译文
+    const [, , , , signal, progressCb] = translateEpubChapter.mock.calls.at(-1);
     await act(async () => {
-      progressCb?.(1, 2, {
+      progressCb(1, 2, {
         partialBilingualHtml:
           "<p>Original Chapter Content</p><p>Partial Trans Text</p>",
         partialTargetHtml: "<p>Partial Trans Text</p>",
@@ -2538,16 +3114,54 @@ describe("FileTranslatePage (M2 UI)", () => {
     });
 
     expect(container.textContent).toContain("Partial Trans Text");
+    return { translateBtn, signal, progressCb, resolveTask, rejectTask };
+  };
 
-    // 模拟任务失败抛错并中断
+  test("a failed chapter trial clears the preview and ignores late progress", async () => {
+    const { rejectTask, progressCb } = await startChapterTrial();
     await act(async () => {
       rejectTask(new Error("Translation Error"));
     });
-
-    // 验证失败后，半截译文被清理，页面展示原本内容，不残留残缺译文
+    expect(container.textContent).toContain("Translation Error");
     expect(container.textContent).not.toContain("Partial Trans Text");
+    await act(async () => {
+      progressCb(2, 2, { partialBilingualHtml: "<p>Late preview</p>" });
+    });
+    expect(container.textContent).not.toContain("Late preview");
     expect(container.textContent).toContain("Original Chapter Content");
   });
+
+  test.each(["resolves", "rejects"])(
+    "a cancelled chapter trial is retryable when the request %s",
+    async (outcome) => {
+      const { translateBtn, signal, resolveTask, rejectTask } =
+        await startChapterTrial();
+      const stop = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent === "停止"
+      );
+      await act(async () => stop.click());
+      expect(signal.aborted).toBe(true);
+      await act(async () => {
+        if (outcome === "resolves") {
+          resolveTask({ bilingualHtml: "<p>Late result</p>" });
+        } else {
+          rejectTask(new Error("Late error"));
+        }
+      });
+      expect(container.textContent).not.toContain("Partial Trans Text");
+      expect(container.textContent).not.toContain("Late result");
+      expect(container.textContent).not.toContain("Late error");
+      expect(container.textContent).toContain("Original Chapter Content");
+      expect(translateBtn.disabled).toBe(false);
+
+      const { translateEpubChapter } = require("../../libs/fileTranslate");
+      translateEpubChapter.mockResolvedValueOnce({
+        bilingualHtml: "<p>Retry succeeded</p>",
+      });
+      await act(async () => translateBtn.click());
+      expect(container.textContent).toContain("Retry succeeded");
+    }
+  );
 
   test("单章 HTML 导出严格过滤正文中的 script 标签与 on* 事件属性（第三轮修复问题 1）", async () => {
     const originalCreate = URL.createObjectURL;

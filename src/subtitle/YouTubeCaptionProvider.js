@@ -5,11 +5,24 @@ import {
   loadTerminologySnapshot,
   TERMINOLOGY_INDEX,
 } from "../libs/terminologyStorage";
-import { apiSubtitle, apiSummarizeContext } from "../apis/index.js";
-import { BilingualSubtitleManager } from "./BilingualSubtitleManager.js";
+import {
+  apiSubtitle,
+  apiSummarizeContext,
+  apiSummarizeContextAndVideo,
+} from "../apis/index.js";
+import {
+  BilingualSubtitleManager,
+  buildHoverTranslationConfig,
+} from "./BilingualSubtitleManager.js";
 import { YouTubeSubtitleList } from "./YouTubeSubtitleList.js";
 import { API_SPE_TYPES } from "../config";
-import { downloadBlobFile } from "../libs/utils.js";
+import { DEFAULT_SUMMARY_PROMPT } from "../config/prompt.js";
+import {
+  supportsApiCapability,
+  supportsCombinedContextSummaryStream,
+} from "../config/serviceSelection";
+import { downloadBlobFile, parseAITerms } from "../libs/utils.js";
+import { parseTerms } from "../libs/terms.js";
 import { newI18n } from "../config";
 import { buildBilingualVtt } from "./vtt.js";
 import { getDocInfo } from "../libs/docInfo.js";
@@ -40,6 +53,7 @@ import {
   builtinSegment,
   formatSubtitles,
   getFromLang,
+  isAsrCaptionTrack,
   prepareTimedTextEvents,
 } from "./youtubeSubtitleProcessing.js";
 import {
@@ -48,6 +62,30 @@ import {
   YT_SUBTITLE_BUTTON_SELECTOR,
   YouTubePlayerUi,
 } from "./youtubePlayerUi.js";
+
+const AI_CONTEXT_TRANSCRIPT_MAX_LENGTH = 60000;
+const AI_CONTEXT_TRANSCRIPT_SEPARATOR = "\n...\n";
+
+function sampleTranscriptForContext(
+  transcript,
+  maxLength = AI_CONTEXT_TRANSCRIPT_MAX_LENGTH
+) {
+  if (transcript.length <= maxLength) {
+    return transcript;
+  }
+
+  const budget = maxLength - AI_CONTEXT_TRANSCRIPT_SEPARATOR.length * 2;
+  const headLength = Math.floor(budget / 3);
+  const middleLength = Math.floor(budget / 3);
+  const tailLength = budget - headLength - middleLength;
+  const middleStart = Math.floor((transcript.length - middleLength) / 2);
+
+  return [
+    transcript.slice(0, headLength),
+    transcript.slice(middleStart, middleStart + middleLength),
+    transcript.slice(-tailLength),
+  ].join(AI_CONTEXT_TRANSCRIPT_SEPARATOR);
+}
 
 /**
  * YouTube 字幕翻译与双语渲染入口。
@@ -61,6 +99,7 @@ export class YouTubeCaptionProvider {
   #captionFinalCues = new Map();
   #captionCacheTimer = null;
   #captionContextPromise = null;
+  #captionContextEnriched = false;
   #bridge;
   #acquirer;
   #asr;
@@ -79,7 +118,7 @@ export class YouTubeCaptionProvider {
   #observedVideoId = null;
   #observedCacheMode = null;
   #watchTimer;
-  #snapshotPending = false;
+  #pendingSnapshotVersion = null;
   #disposed = false;
   #domObserver;
   #checkScheduled = false;
@@ -88,6 +127,7 @@ export class YouTubeCaptionProvider {
   #acquisitionVersion = 0;
   #ccIntentAt = 0;
   #ccIntentCleanup;
+  #pendingCcOff = null;
   #navigating = false;
   #waitingForContent = false;
   // 每次进入新视频时恢复的持久化自动翻译偏好
@@ -104,11 +144,14 @@ export class YouTubeCaptionProvider {
 
   // 最终处理合并、翻译好的双语字幕数组（包含开始/结束时间、原文、翻译）
   #subtitles = [];
+  #canAppendByStart = true;
   // YouTube 返回的原生字幕事件流数据，直接保存以备重处理/降级使用
   #events = [];
   #rawSubtitleEvents = [];
   // 展平并排好序的细粒度单词级别字幕流
   #flatEvents = [];
+  // 当前字幕轨是否为自动生成字幕（ASR）
+  #isAsrTrack = false;
   // 翻译处理进度百分比 (0-100)
   #progressedNum = 0;
   // 视频原字幕的源语言编码，默认 auto
@@ -128,6 +171,9 @@ export class YouTubeCaptionProvider {
   #aiChunkScheduler = null;
   // 当前字幕断句/分块处理的取消控制器，用于视频或字幕轨切换时中止旧流式请求
   #subtitleAbortController = null;
+  // 视频级智能上下文与合并视频总结专用取消控制器：与分块字幕重译（#subtitleAbortController）解耦，
+  // 避免切换翻译接口/断句/术语表时误杀后台流，并在开启 ASR 时保持并行复用，仅在切换视频或销毁时中止。
+  #contextAbortController = null;
 
   // 控制双语字幕渲染、显示和位置计算的管理器实例
   #managerInstance = null;
@@ -236,6 +282,7 @@ export class YouTubeCaptionProvider {
             ? "session"
             : "persistent",
         }),
+        getAsrContext: (signal) => this.#getAsrContext(signal),
         onTasks: (update) => this.#subtitleListManager?.updateAsrTasks(update),
         onState: (state) => {
           const previousTarget = this.#asrState.translationLanguage;
@@ -305,6 +352,9 @@ export class YouTubeCaptionProvider {
       void this.#acquire();
     });
     this.#acquirer = new YouTubeCaptionAcquirer(this.#bridge, (patch) => {
+      // ASR 激活期间 #getAsrContext() 可能静默拉取原生字幕以提炼上下文，
+      // 此时不得污染 #acquisitionState 或弹出原生字幕加载提示。
+      if (this.#asr?.active) return;
       this.#acquisitionState = { ...this.#acquisitionState, ...patch };
       this.#captionCooldownUntil = Math.max(
         this.#captionCooldownUntil,
@@ -398,6 +448,9 @@ export class YouTubeCaptionProvider {
     this.#captionCacheTimer = null;
     this.#captionFinalCues.clear();
     this.#captionContextPromise = null;
+    this.#captionContextEnriched = false;
+    this.#contextAbortController?.abort();
+    this.#contextAbortController = null;
     this.#captionCacheContext = null;
     this.#captionCacheGeneration = null;
     this.#nativeCaptionSnapshot = null;
@@ -410,17 +463,18 @@ export class YouTubeCaptionProvider {
     this.#acquisitionVersion++;
     this.#acquirer?.cancel();
     this.#subtitleAbortController?.abort();
+    this.#abortContextController();
     this.#processingVersion++;
     this.#destroyManager({ destroyList: true });
     this.#playerUi.removeToggleButton();
-    this.#ytSubtitleStateObserver?.disconnect();
-    this.#ccIntentCleanup?.();
+    this.#unbindCc();
     this.#adObserver?.disconnect();
     clearMsgHistory(this.#setting.apiSlug);
     this.#subtitles = [];
     this.#events = [];
     this.#rawSubtitleEvents = [];
     this.#flatEvents = [];
+    this.#isAsrTrack = false;
     this.#progressed = 0;
     this.#fromLang = "auto";
     this.#docInfo = {};
@@ -429,8 +483,6 @@ export class YouTubeCaptionProvider {
     this.#activeTrackKey = null;
     this.#aiChunkScheduler = null;
     this.#boundPlayer = null;
-    this.#boundCc = null;
-    this.#lastCc = null;
     this.#observedVideoId = null;
     this.#ccBlocked = false;
     this.#waitingForContent = false;
@@ -438,6 +490,23 @@ export class YouTubeCaptionProvider {
     this.#acquisitionState = { phase: "idle" };
     this.#setting.autoTranslate = this.#defaultAutoTranslate;
     if (clearBridge) this.#bridge?.clear();
+  }
+
+  #isCurrentAcquisition(videoId, version) {
+    return (
+      !this.#disposed &&
+      version === this.#acquisitionVersion &&
+      videoId === this.#videoId &&
+      this.#setting.autoTranslate &&
+      !this.#ccBlocked
+    );
+  }
+
+  async #requestTrackSnapshot(videoId) {
+    const snapshot = await this.#bridge.request("snapshot", videoId, {
+      lightweight: true,
+    });
+    return snapshot?.videoId === videoId ? snapshot : null;
   }
 
   #checkPlayer() {
@@ -456,12 +525,15 @@ export class YouTubeCaptionProvider {
       this.#observedCacheMode = cacheMode;
     }
     if (!videoId || !player) return;
-    if (player !== this.#boundPlayer) {
+    const playerChanged = player !== this.#boundPlayer;
+    if (playerChanged) {
       this.#seekCleanup?.();
       this.#acquirer.cancel();
       this.#acquisitionVersion++;
       this.#subtitleAbortController?.abort();
+      this.#abortContextController();
       this.#processingVersion++;
+      this.#processingId = null;
       this.#destroyManager();
       this.#subtitleListManager?.destroy();
       this.#subtitleListManager = null;
@@ -477,8 +549,6 @@ export class YouTubeCaptionProvider {
         video?.removeEventListener("seeking", seeking);
         video?.removeEventListener("seeked", seeked);
       };
-      this.#boundCc = null;
-      this.#lastCc = null;
       this.#acquisitionState = { phase: "idle" };
       const ads = player.querySelector(YT_AD_SELECTOR);
       if (ads) this.#moAds(ads);
@@ -488,9 +558,17 @@ export class YouTubeCaptionProvider {
       (window.location.pathname.startsWith("/shorts/") ? player : null);
     this.#playerUi.injectToggleButton(controls);
     const cc = player.querySelector(YT_SUBTITLE_BUTTON_SELECTOR);
-    if (cc !== this.#boundCc) {
+    if (playerChanged || cc !== this.#boundCc) {
+      this.#unbindCc();
       this.#boundCc = cc;
-      this.#lastCc = cc?.getAttribute("aria-pressed") === "true";
+      this.#lastCc = this.#readCcPressed(cc);
+      // 原生字幕开关首次出现或控件被重建时，如果 CC 处于关闭状态且没有可用的
+      // ASR 服务，就停止正在进行的抓取/渲染，等用户打开 CC 后再开始，否则
+      // CC 关闭的视频也会显示译文（#1450）。配置了 ASR 服务时保持原行为，
+      // 字幕源仍需抓取供 ASR 等待期间展示。
+      if (this.#lastCc === false && !this.#asr?.service()) {
+        this.#applyInitialDisabledCc();
+      }
       if (cc) this.#observeYtSubtitleState(cc);
     }
     if (this.#setting.autoTranslate && !this.#ccBlocked)
@@ -506,23 +584,18 @@ export class YouTubeCaptionProvider {
       this.#acquisitionState.phase === "idle"
     )
       void this.#acquire();
+    const version = this.#acquisitionVersion;
     if (
       !this.#setting.autoTranslate ||
       this.#ccBlocked ||
-      this.#snapshotPending
+      this.#pendingSnapshotVersion === version
     )
       return;
-    this.#snapshotPending = true;
-    const epoch = this.#acquisitionVersion;
-    this.#bridge
-      .request("snapshot", videoId, { lightweight: true })
+    // A previous video may still have a pending request when the new player is ready.
+    this.#pendingSnapshotVersion = version;
+    this.#requestTrackSnapshot(videoId)
       .then((snapshot) => {
-        if (
-          this.#disposed ||
-          epoch !== this.#acquisitionVersion ||
-          snapshot.videoId !== this.#videoId
-        )
-          return;
+        if (!snapshot || !this.#isCurrentAcquisition(videoId, version)) return;
         if (snapshot.isAd) {
           this.#waitingForContent = true;
           return;
@@ -548,10 +621,13 @@ export class YouTubeCaptionProvider {
           this.#acquirer.cancel();
           this.#acquisitionVersion++;
           this.#subtitleAbortController?.abort();
+          this.#abortContextController();
           this.#processingVersion++;
+          this.#processingId = null;
           this.#destroyManager();
           this.#subtitles = [];
           this.#flatEvents = [];
+          this.#isAsrTrack = false;
           this.#events = [];
           this.#activeTrackKey = null;
           this.#rawSubtitleEvents = [];
@@ -562,18 +638,29 @@ export class YouTubeCaptionProvider {
       })
       .catch(() => {})
       .finally(() => {
-        this.#snapshotPending = false;
+        if (this.#pendingSnapshotVersion === version)
+          this.#pendingSnapshotVersion = null;
       });
   }
 
+  /**
+   * 判断当前是否允许在无原生字幕时自动推荐并打开 ASR 面板。
+   * Shorts 页面上下滑切换频繁，无字幕时自动弹出悬浮面板会遮挡视频，仅保留手动入口。
+   *
+   * @private
+   * @returns {boolean}
+   */
+  #canAutoRecommendAsr() {
+    return (
+      youtubeAsrSupported &&
+      !this.#asrDisabled &&
+      Boolean(this.#asr?.service()) &&
+      !window.location.pathname.startsWith("/shorts/")
+    );
+  }
+
   #suggestAsrTab() {
-    if (
-      !youtubeAsrSupported ||
-      this.#asrTabSuggested ||
-      this.#asrDisabled ||
-      !this.#asr?.service()
-    )
-      return;
+    if (this.#asrTabSuggested || !this.#canAutoRecommendAsr()) return;
     this.#ensureSubtitleList();
     if (!this.#subtitleListManager) return;
     this.#asrTabSuggested = true;
@@ -599,7 +686,7 @@ export class YouTubeCaptionProvider {
         );
       return;
     }
-    if (this.#subtitles.length && this.#flatEvents.length) {
+    if (this.#subtitles.length || this.#flatEvents.length) {
       this.#nativeCaptionSnapshot = {
         videoId: this.#videoId,
         subtitles: this.#subtitles.map((cue) =>
@@ -608,6 +695,7 @@ export class YouTubeCaptionProvider {
         events: this.#events,
         rawEvents: this.#rawSubtitleEvents,
         flatEvents: this.#flatEvents,
+        isAsrTrack: this.#isAsrTrack,
         fromLang: this.#fromLang,
         progressed: this.#progressed,
         trackKey: this.#activeTrackKey,
@@ -620,6 +708,7 @@ export class YouTubeCaptionProvider {
     this.#acquirer?.cancel();
     this.#processingVersion++;
     this.#subtitleAbortController?.abort();
+    this.#subtitleAbortController = new AbortController();
     this.#aiChunkScheduler = null;
     this.#processingId = null;
     this.#activeTrackKey = null;
@@ -628,12 +717,19 @@ export class YouTubeCaptionProvider {
     this.#subtitles = [];
     this.#events = [];
     this.#flatEvents = [];
+    this.#isAsrTrack = false;
     this.#rawSubtitleEvents = [];
     this.#acquisitionState = { phase: "off" };
     this.#progressed = 0;
     this.#subtitleListManager?.setBilingualSubtitles([], 0);
     this.#playerUi.hideYtCaption();
+    if (!this.#contextAbortController) {
+      this.#contextAbortController = new AbortController();
+    }
     this.#asr.start();
+    void this.#getAsrContext(this.#contextAbortController.signal).catch(
+      () => {}
+    );
   }
 
   #restoreNativeCaptions() {
@@ -643,6 +739,7 @@ export class YouTubeCaptionProvider {
     this.#events = snapshot.events;
     this.#rawSubtitleEvents = snapshot.rawEvents;
     this.#flatEvents = snapshot.flatEvents;
+    this.#isAsrTrack = Boolean(snapshot.isAsrTrack);
     this.#fromLang = snapshot.fromLang;
     this.#progressed = snapshot.progressed;
     this.#activeTrackKey = snapshot.trackKey;
@@ -652,7 +749,11 @@ export class YouTubeCaptionProvider {
     const processingVersion = (this.#processingVersion += 1);
     this.#subtitleAbortController?.abort();
     this.#subtitleAbortController = new AbortController();
+    this.#abortContextController();
     this.#captionContextPromise = null;
+    this.#captionContextEnriched = false;
+    this.#contextAbortController?.abort();
+    this.#contextAbortController = null;
     this.#startManager();
     this.#subtitleListManager?.setBilingualSubtitles(
       this.#subtitles,
@@ -756,7 +857,7 @@ export class YouTubeCaptionProvider {
     const videoId = this.#videoId;
     this.#acquisitionState = { phase: "loading" };
     try {
-      let snapshot, cacheEntry;
+      let cacheEntry;
       if (
         !window.location.pathname.startsWith("/shorts/") &&
         (this.#setting.captionCacheLimit ?? 100) > 0
@@ -764,28 +865,14 @@ export class YouTubeCaptionProvider {
         const cached = await captionCacheRequest("lookup", { videoId }).catch(
           () => null
         );
-        if (
-          this.#disposed ||
-          version !== this.#acquisitionVersion ||
-          videoId !== this.#videoId ||
-          !this.#setting.autoTranslate ||
-          this.#ccBlocked
-        )
-          return;
+        if (!this.#isCurrentAcquisition(videoId, version)) return;
         this.#captionCacheGeneration = cached?.generation ?? null;
         if (!refresh) cacheEntry = cached?.entry;
         if (!refresh && cached?.entry) {
-          snapshot = await this.#bridge
-            .request("snapshot", videoId, { lightweight: true })
-            .catch(() => null);
-          if (
-            this.#disposed ||
-            version !== this.#acquisitionVersion ||
-            videoId !== this.#videoId ||
-            !this.#setting.autoTranslate ||
-            this.#ccBlocked
-          )
-            return;
+          const snapshot = await this.#requestTrackSnapshot(videoId).catch(
+            () => null
+          );
+          if (!this.#isCurrentAcquisition(videoId, version)) return;
           const track = snapshot && selectCaptionTrack(snapshot);
           if (
             snapshot?.ready &&
@@ -869,6 +956,17 @@ export class YouTubeCaptionProvider {
     void this.#asr?.dispose();
   }
 
+  #unbindCc() {
+    this.#ytSubtitleStateObserver?.disconnect();
+    this.#ytSubtitleStateObserver = null;
+    this.#ccIntentCleanup?.();
+    this.#ccIntentCleanup = null;
+    this.#ccIntentAt = 0;
+    this.#boundCc = null;
+    this.#lastCc = null;
+    this.#cancelCcOff();
+  }
+
   /**
    * 建立对 YouTube 原生字幕按钮状态的 MutationObserver 观察器。
    *
@@ -877,8 +975,6 @@ export class YouTubeCaptionProvider {
    * @returns {void}
    */
   #observeYtSubtitleState(ytSubtitleBtn) {
-    this.#ytSubtitleStateObserver?.disconnect();
-    this.#ccIntentCleanup?.();
     const intent = () => {
       this.#ccIntentAt = Date.now();
     };
@@ -898,6 +994,59 @@ export class YouTubeCaptionProvider {
     this.#syncYtSubtitleState(ytSubtitleBtn);
   }
 
+  #readCcPressed(btn) {
+    const pressed = btn?.getAttribute("aria-pressed");
+    if (pressed === "true") return true;
+    if (pressed === "false") return false;
+    return null;
+  }
+
+  #applyInitialDisabledCc() {
+    // 覆盖缓存查询/快照请求等早期抓取阶段（此时 inFlight 尚未置为 true），避免状态停留在 loading。
+    const active =
+      this.#acquirer?.inFlight ||
+      this.#processingId ||
+      this.#managerInstance ||
+      this.#subtitleListManager ||
+      this.#subtitles.length ||
+      ["loading", "waiting", "waiting_playback", "ready"].includes(
+        this.#acquisitionState.phase
+      );
+    if (active) this.#stopForDisabledCc();
+    else this.#ccBlocked = true;
+  }
+
+  #cancelCcOff() {
+    clearTimeout(this.#pendingCcOff?.timer);
+    this.#pendingCcOff = null;
+  }
+
+  #confirmCcOff(btn) {
+    // 字幕轨初始化时 CC 可能短暂关闭。只延迟停止操作，不延迟记录按钮状态，
+    // 避免用户手动重启翻译后，重复写入 false 又被当作一次新的关闭。
+    if (this.#pendingCcOff?.timer != null) return;
+    const videoId = this.#observedVideoId;
+    const timer = setTimeout(() => {
+      this.#pendingCcOff = null;
+      const player = activeYoutubePlayer();
+      if (player?.querySelector(YT_SUBTITLE_BUTTON_SELECTOR) !== btn) {
+        // 控件暂时离开页面后，即使重新挂载同一节点也要重新读取初始状态。
+        this.#unbindCc();
+        return;
+      }
+      if (
+        videoId !== this.#videoId ||
+        this.#readCcPressed(btn) !== false ||
+        this.#asr?.active ||
+        this.#asr?.service()
+      )
+        return;
+      this.#stopForDisabledCc();
+      this.#playerUi.updateMenuProps();
+    }, 1000);
+    this.#pendingCcOff = { timer };
+  }
+
   /**
    * 同步本插件的双语字幕状态至原生的字幕开关属性。
    *
@@ -906,41 +1055,54 @@ export class YouTubeCaptionProvider {
    * @returns {void}
    */
   #syncYtSubtitleState(ytSubtitleBtn) {
-    if (this.#asr?.active) {
-      this.#lastCc = ytSubtitleBtn.getAttribute("aria-pressed") === "true";
+    const on = this.#readCcPressed(ytSubtitleBtn);
+    // 属性缺失时中断计时，保留上次明确状态和待确认的开关变化。
+    if (on === null) {
+      if (this.#pendingCcOff) {
+        clearTimeout(this.#pendingCcOff.timer);
+        this.#pendingCcOff.timer = null;
+      }
       return;
     }
-    const on = ytSubtitleBtn.getAttribute("aria-pressed") === "true";
     const wasOn = this.#lastCc;
     this.#lastCc = on;
-    if (on) {
-      if (this.#ccBlocked || wasOn === false) {
+    if (this.#asr?.active) {
+      this.#cancelCcOff();
+      return;
+    }
+    const pending = this.#pendingCcOff;
+    const userIntent = this.#ccIntentAt && Date.now() - this.#ccIntentAt < 1500;
+    this.#ccIntentAt = 0;
+    if (
+      (wasOn || pending) &&
+      !on &&
+      !userIntent &&
+      this.#setting.autoTranslate &&
+      !this.#asr?.service()
+    ) {
+      this.#confirmCcOff(ytSubtitleBtn);
+      return;
+    }
+    this.#cancelCcOff();
+    if (on === true) {
+      // 短暂关闭不打断已有字幕或进行中的抓取；上次未取得字幕时仍允许重新获取，
+      // 由 #acquire 统一处理冷却时间。
+      const retry = ["empty", "error", "cooldown"].includes(
+        this.#acquisitionState.phase
+      );
+      if (this.#ccBlocked || (wasOn === false && (!pending || retry))) {
         this.#ccBlocked = false;
         this.#acquisitionState = { phase: "idle" };
         void this.#acquire();
       } else this.#startManager();
-    } else if (
-      wasOn === true &&
-      this.#ccIntentAt &&
-      Date.now() - this.#ccIntentAt < 1500
-    ) {
-      this.#ccBlocked = true;
-      this.#playerUi.resetTaskFeedback();
-      this.#acquisitionVersion++;
-      this.#acquirer?.cancel();
-      this.#bridge?.clear();
-      this.#processingVersion++;
-      this.#subtitleAbortController?.abort();
-      this.#aiChunkScheduler = null;
-      this.#destroyManager();
-      this.#acquisitionState = {
-        ...this.#acquisitionState,
-        phase: "cc_off",
-        code: null,
-        cooldownUntil: this.#captionCooldownUntil,
-      };
+    } else if (on === false) {
+      if (wasOn === null && !this.#asr?.service()) {
+        // 同一 CC 按钮绑定时未带 aria-pressed，首次写入明确的关闭状态时同样走初始关闭路径。
+        this.#applyInitialDisabledCc();
+      } else if ((wasOn || pending) && userIntent) {
+        this.#stopForDisabledCc();
+      }
     }
-    this.#ccIntentAt = 0;
     this.#playerUi.updateMenuProps();
   }
 
@@ -1016,7 +1178,10 @@ export class YouTubeCaptionProvider {
 
           if (node.matches(adLayoutSelector)) {
             logger.child("subtitle").debug("Youtube Provider: Ad ends!");
-            if (this.#setting.autoTranslate) {
+            if (
+              this.#setting.autoTranslate &&
+              (this.#managerInstance || this.#asr?.active)
+            ) {
               this.#playerUi.hideYtCaption();
             }
             if (videoEl && skipAd) {
@@ -1077,6 +1242,7 @@ export class YouTubeCaptionProvider {
 
   async #restartWithTerminology(previousApiSlug = null) {
     const version = ++this.#processingVersion;
+    this.#processingId = null;
     this.#subtitleAbortController?.abort();
     const restartAsr =
       !!this.#asr &&
@@ -1108,6 +1274,7 @@ export class YouTubeCaptionProvider {
       [
         "apiSlug",
         "toLang",
+        "toLang2",
         "segSlug",
         "forceSubtitleRetranslate",
         "aiContextSlug",
@@ -1173,6 +1340,14 @@ export class YouTubeCaptionProvider {
       this.#asr?.active &&
       ["forceSubtitleRetranslate", "aiContextSlug"].includes(name)
     ) {
+      if (name === "aiContextSlug") {
+        // 切换或关闭智能上下文时重置已缓存的上下文状态，避免重启 ASR 后继续沿用旧总结。
+        this.#docInfo = getDocInfo();
+        this.#captionContextPromise = null;
+        this.#captionContextEnriched = false;
+        this.#contextAbortController?.abort();
+        this.#contextAbortController = null;
+      }
       void this.#asr.restart();
       return;
     }
@@ -1209,13 +1384,17 @@ export class YouTubeCaptionProvider {
    * @returns {void}
    */
   #toggleTranslation() {
+    this.#cancelCcOff();
     if (!this.#setting.autoTranslate) {
       this.#asrWanted = this.#asrWanted || !!this.#asr?.active;
       void this.#asr?.stop();
       this.#playerUi.resetTaskFeedback();
       this.#acquisitionVersion++;
       this.#acquirer?.cancel();
+      this.#abortContextController();
       this.#bridge?.clear();
+      this.#contextAbortController?.abort();
+      this.#contextAbortController = null;
       this.#acquisitionState = { ...this.#acquisitionState, phase: "off" };
       if (this.#flatEvents.length) {
         this.#processingVersion += 1;
@@ -1263,8 +1442,12 @@ export class YouTubeCaptionProvider {
     this.#destroyManager();
     clearMsgHistory(this.#setting.apiSlug);
     this.#docInfo = getDocInfo();
+    this.#captionContextPromise = null;
+    this.#captionContextEnriched = false;
+    this.#contextAbortController?.abort();
+    this.#contextAbortController = null;
 
-    await this.#enrichDocInfoWithAI(this.#flatEvents, processingVersion);
+    await this.#ensureCaptionContext(processingVersion);
     if (this.#isStaleProcessing(processingVersion)) return;
 
     this.#processEvents({
@@ -1422,6 +1605,7 @@ export class YouTubeCaptionProvider {
     this.#processingId = trackKey;
     this.#subtitleAbortController?.abort();
     this.#subtitleAbortController = new AbortController();
+    this.#abortContextController();
     this.#aiChunkScheduler = null;
 
     if (this.#flatEvents.length) {
@@ -1431,13 +1615,15 @@ export class YouTubeCaptionProvider {
       this.#events = [];
       this.#rawSubtitleEvents = [];
       this.#flatEvents = [];
+      this.#isAsrTrack = false;
       this.#progressed = 0;
       this.#activeTrackKey = null;
       this.#aiChunkScheduler = null;
     }
 
     try {
-      const { toLang } = this.#setting;
+      const effectiveSetting = this.#effectiveSetting(fromLang);
+      const { toLang } = effectiveSetting;
       this.#fullDescription = fullDescription || "";
       this.#rawSubtitleEvents = events;
       this.#subtitleListManager?.updateRawSubtitleEvents?.(events);
@@ -1460,9 +1646,11 @@ export class YouTubeCaptionProvider {
         return;
       }
 
+      const isAsr = isAsrCaptionTrack(track);
       const { events: subtitleEvents, flatEvents } = prepareTimedTextEvents(
         events,
-        fromLang
+        fromLang,
+        { isAsr }
       );
       if (!flatEvents?.length) {
         logger
@@ -1474,6 +1662,7 @@ export class YouTubeCaptionProvider {
 
       this.#events = subtitleEvents;
       this.#flatEvents = flatEvents;
+      this.#isAsrTrack = isAsr;
       this.#fromLang = fromLang;
       this.#activeTrackKey = trackKey;
       this.#docInfo = getDocInfo();
@@ -1487,12 +1676,13 @@ export class YouTubeCaptionProvider {
       )
         return;
       const [segmentationSignature, translationSignature] = await Promise.all([
-        captionSegmentationSignature(this.#setting),
-        captionTranslationSignature(this.#setting),
+        captionSegmentationSignature(effectiveSetting),
+        captionTranslationSignature(effectiveSetting),
       ]).catch(() => [null, null]);
       if (this.#isStaleProcessing(processingVersion)) return;
       this.#captionFinalCues.clear();
       this.#captionContextPromise = null;
+      this.#captionContextEnriched = false;
       this.#captionCacheContext = {
         videoId,
         track,
@@ -1501,6 +1691,7 @@ export class YouTubeCaptionProvider {
         segmentationSignature,
         translationSignature,
         complete: false,
+        hasFallback: false,
         generation: this.#captionCacheGeneration,
       };
       if (
@@ -1559,6 +1750,39 @@ export class YouTubeCaptionProvider {
   }
 
   /**
+   * Resolve the effective target language for a subtitle source language,
+   * falling back to `toLang2` when the caption language matches `toLang`.
+   *
+   * @private
+   * @param {string} [fromLang=this.#fromLang] Subtitle source language code.
+   * @returns {string} Effective target language code.
+   */
+  #resolveTargetLang(fromLang = this.#fromLang) {
+    const { toLang, toLang2, translateVariants = true } = this.#setting;
+    if (
+      fromLang &&
+      fromLang !== "auto" &&
+      toLang2 &&
+      isSameLang(fromLang, toLang, translateVariants) &&
+      !isSameLang(fromLang, toLang2, translateVariants)
+    ) {
+      return toLang2;
+    }
+    return toLang;
+  }
+
+  /**
+   * Build a shallow setting copy with the resolved target language for a source track.
+   *
+   * @private
+   * @param {string} [fromLang=this.#fromLang] Subtitle source language code.
+   * @returns {object} Setting snapshot with effective `toLang`.
+   */
+  #effectiveSetting(fromLang = this.#fromLang) {
+    return { ...this.#setting, toLang: this.#resolveTargetLang(fromLang) };
+  }
+
+  /**
    * 核心断句分句渲染调度器。
    * 负责将展平后的 flatEvents 传递给断句流程，并启动 BilingualSubtitleManager 实例。
    *
@@ -1579,6 +1803,7 @@ export class YouTubeCaptionProvider {
     signal,
   }) {
     try {
+      const effectiveSetting = this.#effectiveSetting(fromLang);
       if (
         !(await this.#prepareTerminology()) ||
         this.#isStaleProcessing(processingVersion)
@@ -1587,8 +1812,8 @@ export class YouTubeCaptionProvider {
       if (this.#captionCacheContext) {
         const [segmentationSignature, translationSignature] = await Promise.all(
           [
-            captionSegmentationSignature(this.#setting),
-            captionTranslationSignature(this.#setting),
+            captionSegmentationSignature(effectiveSetting),
+            captionTranslationSignature(effectiveSetting),
           ]
         ).catch(() => [null, null]);
         if (this.#isStaleProcessing(processingVersion)) return;
@@ -1596,6 +1821,7 @@ export class YouTubeCaptionProvider {
         if (context.segmentationSignature !== segmentationSignature) {
           this.#captionFinalCues.clear();
           context.complete = false;
+          context.hasFallback = false;
         } else if (context.translationSignature !== translationSignature) {
           for (const cue of this.#captionFinalCues.values())
             cue.translation = "";
@@ -1616,8 +1842,12 @@ export class YouTubeCaptionProvider {
         }
       }
       const processingSetting = this.#hasRuntimeApiOverride
-        ? { ...this.#setting, forceSubtitleRetranslate: true }
-        : this.#setting;
+        ? {
+            ...effectiveSetting,
+            forceSubtitleRetranslate: true,
+            isAsrTrack: this.#isAsrTrack,
+          }
+        : { ...effectiveSetting, isAsrTrack: this.#isAsrTrack };
       const [subtitles, progressed, aiChunkScheduler] = await eventsToSubtitles(
         {
           videoId,
@@ -1639,7 +1869,9 @@ export class YouTubeCaptionProvider {
             }),
           onAppendSubtitles: ({ subtitles, progressed }) => {
             if (!this.#isStaleProcessing(processingVersion))
-              this.#appendProcessedSubtitles(subtitles, progressed);
+              this.#appendProcessedSubtitles(subtitles, progressed, {
+                incremental: true,
+              });
           },
           onChunkComplete: (chunk) => {
             if (!this.#isStaleProcessing(processingVersion))
@@ -1697,7 +1929,7 @@ export class YouTubeCaptionProvider {
   }
 
   #ensureCaptionContext(processingVersion) {
-    if (this.#docInfo.summary) return Promise.resolve();
+    if (this.#captionContextEnriched) return Promise.resolve();
     if (!this.#captionContextPromise) {
       this.#captionContextPromise = this.#enrichDocInfoWithAI(
         this.#flatEvents,
@@ -1707,9 +1939,192 @@ export class YouTubeCaptionProvider {
     return this.#captionContextPromise;
   }
 
+  async #getAsrContext(signal) {
+    const createAbortError = () =>
+      signal?.reason || new DOMException("Cancelled", "AbortError");
+    const raceWithAbort = (promise) => {
+      if (!signal) return promise;
+      if (signal.aborted) return Promise.reject(createAbortError());
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(createAbortError());
+        signal.addEventListener("abort", onAbort, { once: true });
+        Promise.resolve(promise).then(
+          (value) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          }
+        );
+      });
+    };
+
+    const videoId = this.#videoId;
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    if (!videoId || this.#disposed) {
+      return { basePrompt: "", summary: "" };
+    }
+    if (!this.#docInfo || !Object.keys(this.#docInfo).length) {
+      this.#docInfo = getDocInfo();
+    }
+    const { aiContextSlug } = this.#setting;
+    const hasAiContext = Boolean(aiContextSlug && aiContextSlug !== "-");
+    if (hasAiContext && !this.#captionContextEnriched) {
+      if (this.#captionContextPromise) {
+        await raceWithAbort(this.#captionContextPromise.catch(() => {}));
+      } else {
+        let flatEvents =
+          this.#flatEvents.length > 0
+            ? this.#flatEvents
+            : this.#nativeCaptionSnapshot?.videoId === videoId &&
+                this.#nativeCaptionSnapshot.flatEvents?.length > 0
+              ? this.#nativeCaptionSnapshot.flatEvents
+              : null;
+        if (!flatEvents && this.#acquirer && !signal?.aborted) {
+          const onAbortAcquire = () => {
+            this.#acquirer?.cancel();
+          };
+          signal?.addEventListener?.("abort", onAbortAcquire, { once: true });
+          try {
+            const acquired = await raceWithAbort(
+              this.#acquirer.acquire(videoId)
+            );
+            if (
+              !signal?.aborted &&
+              !this.#disposed &&
+              acquired?.videoId === videoId &&
+              acquired?.events?.length
+            ) {
+              if (acquired.fullDescription && !this.#fullDescription) {
+                this.#fullDescription = acquired.fullDescription;
+              }
+              flatEvents = prepareTimedTextEvents(acquired.events).flatEvents;
+            }
+          } catch (err) {
+            if (signal?.aborted || err?.name === "AbortError") throw err;
+            // No YouTube caption track available; fall back to title/description/terms.
+          } finally {
+            signal?.removeEventListener?.("abort", onAbortAcquire);
+          }
+        }
+        if (
+          flatEvents?.length &&
+          !signal?.aborted &&
+          !this.#disposed &&
+          videoId === this.#videoId
+        ) {
+          if (!this.#captionContextPromise) {
+            const processingVersion = this.#processingVersion;
+            this.#captionContextPromise = this.#enrichDocInfoWithAI(
+              flatEvents,
+              processingVersion
+            );
+          }
+          await raceWithAbort(this.#captionContextPromise.catch(() => {}));
+        }
+      }
+    }
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    if (this.#disposed || videoId !== this.#videoId) {
+      return { basePrompt: "", summary: "" };
+    }
+    const parts = [];
+    const title = (this.#docInfo?.title || document.title || "").trim();
+    if (title) parts.push(`Title: ${title}`);
+    // 仅在真正通过 AI 完成智能上下文增强后才返回 summary；
+    // 无原生字幕视频下 docInfo.summary 仅为 DOM 兜底简介，不能传给 textProcessor.setContextSummary 误跳过 ASR 总结。
+    const summary =
+      hasAiContext &&
+      this.#captionContextEnriched &&
+      typeof this.#docInfo?.summary === "string"
+        ? this.#docInfo.summary.trim()
+        : "";
+    if (summary) {
+      parts.push(`Context:\n${summary}`);
+    } else {
+      const desc = (
+        this.#fullDescription ||
+        this.#docInfo?.description ||
+        ""
+      ).trim();
+      if (desc) parts.push(`Description: ${desc.slice(0, 2000)}`);
+    }
+    const terms = [];
+    const tables = this.#setting.terminologyTables;
+    if (tables && typeof tables === "object") {
+      const seen = new Set();
+      let totalChars = 0;
+      const MAX_TERMS = 100;
+      const MAX_TERM_CHARS = 1000;
+      const addTerm = (rawTerm) => {
+        const term = String(rawTerm || "").trim();
+        if (!term || seen.has(term)) return false;
+        const nextChars = totalChars + term.length + (terms.length ? 2 : 0);
+        if (terms.length >= MAX_TERMS || nextChars > MAX_TERM_CHARS) {
+          return true;
+        }
+        seen.add(term);
+        terms.push(term);
+        totalChars = nextChars;
+        return false;
+      };
+      const tableList = Array.isArray(tables) ? tables : Object.values(tables);
+      outer: for (const table of tableList) {
+        if (!table || typeof table !== "object") continue;
+        // 真实术语表快照结构：{ id, name, terms: string, aiTerms: string, normalMatchMode }
+        if (typeof table.terms === "string" && table.terms.trim()) {
+          const parsed = parseTerms(table.terms, { fullDiagnostics: false });
+          for (const entry of parsed.originalOrder || parsed.terms || []) {
+            if (addTerm(entry?.key)) break outer;
+          }
+        }
+        if (typeof table.aiTerms === "string" && table.aiTerms.trim()) {
+          for (const src of Object.keys(parseAITerms(table.aiTerms))) {
+            if (addTerm(src)) break outer;
+          }
+        }
+        // 兼容旧测试或数组/entries 形态
+        const entries = Array.isArray(table)
+          ? table
+          : Array.isArray(table?.entries)
+            ? table.entries
+            : [];
+        for (const entry of entries) {
+          const term = entry?.source ?? entry?.src ?? entry?.term ?? "";
+          if (addTerm(term)) break outer;
+        }
+      }
+    }
+    if (terms.length) {
+      parts.push(`Terms: ${terms.join(", ")}`);
+    }
+    return {
+      basePrompt: parts.join("\n").trim(),
+      summary,
+    };
+  }
+
   // Only finalized source chunks and successful translations enter this map.
-  #recordCaptionChunk({ subtitles, progressed, start, end }) {
+  #recordCaptionChunk({
+    subtitles,
+    progressed,
+    start,
+    end,
+    isFallback = false,
+    fallback = false,
+  }) {
     if (!this.#captionCacheContext) return;
+    if (isFallback || fallback) {
+      // 任意分块降级为规则断句时，禁止在 AI segmentationSignature 下把缓存标记为完整，
+      // 以便短暂故障恢复后重新打开视频仍可重新触发 AI 断句。
+      this.#captionCacheContext.hasFallback = true;
+    }
     const previous = new Map(this.#captionFinalCues);
     const rendered = new Map(
       this.#subtitles.map((cue) => [captionCueKey(cue), cue])
@@ -1743,7 +2158,8 @@ export class YouTubeCaptionProvider {
       )
         this.#subtitles.splice(i, 1);
     }
-    this.#captionCacheContext.complete = progressed === 100;
+    this.#captionCacheContext.complete =
+      progressed === 100 && !this.#captionCacheContext.hasFallback;
     this.#appendProcessedSubtitles(
       (subtitles || []).map((cue) => ({
         ...cue,
@@ -1786,14 +2202,16 @@ export class YouTubeCaptionProvider {
         segmentationSignature,
         translationSignature,
         complete,
-        ...entry
+        ...rest
       } = latest;
+      const entry = { ...rest };
+      delete entry.hasFallback;
       if (this.#captionFinalCues.size)
         entry.bilingual = {
           segmentationSignature,
           translationSignature,
           complete,
-          toLang: this.#setting.toLang,
+          toLang: this.#resolveTargetLang(),
           cues: [...this.#captionFinalCues.values()].sort(
             (a, b) => a.start - b.start
           ),
@@ -1813,12 +2231,25 @@ export class YouTubeCaptionProvider {
    * @private
    * @param {Array<object>} subtitles 新返回的字幕条目。
    * @param {number} progressed 后台处理进度百分比。
-   * @returns {Array<object>} 本次新增的字幕条目。
+   * @param {boolean} incremental Whether the cues came from an incremental callback.
+   * @returns {Array<object>} Cues added or updated, in input order.
    */
-  #upsertProcessedSubtitles(subtitles, progressed) {
+  #upsertProcessedSubtitles(subtitles, progressed, incremental) {
     if (!subtitles?.length) {
       this.#progressed = progressed;
       return [];
+    }
+
+    if (!this.#subtitles.length) this.#canAppendByStart = true;
+    if (incremental && this.#canAppendByStart && subtitles.length === 1) {
+      const cue = subtitles[0];
+      const last = this.#subtitles.at(-1);
+      // A strictly later start rules out any existing start:end key.
+      if (Number.isFinite(cue.start) && (!last || cue.start > last.start)) {
+        this.#subtitles.push(cue);
+        this.#progressed = progressed;
+        return subtitles;
+      }
     }
 
     const existed = new Map(
@@ -1827,6 +2258,9 @@ export class YouTubeCaptionProvider {
     const changed = [];
 
     for (const subtitle of subtitles) {
+      // A non-finite start can leave even the finite cues out of order after
+      // sorting. Use the full index until this timeline is cleared.
+      if (!Number.isFinite(subtitle.start)) this.#canAppendByStart = false;
       const key = `${subtitle.start}:${subtitle.end}`;
       const index = existed.get(key);
       if (index !== undefined) {
@@ -1853,9 +2287,15 @@ export class YouTubeCaptionProvider {
    * @private
    * @param {Array<object>} subtitles 当前分块生成的字幕条目。
    * @param {number} progressed 后台处理进度百分比。
+   * @param {object} [options] Only incremental callbacks may bypass the full merge.
+   * @param {boolean} [options.incremental=false]
    * @returns {void}
    */
-  #appendProcessedSubtitles(subtitles, progressed) {
+  #appendProcessedSubtitles(
+    subtitles,
+    progressed,
+    { incremental = false } = {}
+  ) {
     if (!this.#asr?.active)
       subtitles = subtitles?.map((cue) => {
         const translation = this.#captionFinalCues.get(
@@ -1867,7 +2307,8 @@ export class YouTubeCaptionProvider {
       });
     const managedSubtitles = this.#upsertProcessedSubtitles(
       subtitles,
-      progressed
+      progressed,
+      incremental
     );
 
     if (!this.#managerInstance && this.#subtitles.length) {
@@ -1907,6 +2348,7 @@ export class YouTubeCaptionProvider {
     this.#playerUi.showNotification(this.#i18n("starting_reprocess_events"));
 
     const processingVersion = (this.#processingVersion += 1);
+    this.#processingId = null;
     this.#subtitleAbortController?.abort();
     this.#subtitleAbortController = new AbortController();
     this.#aiChunkScheduler = null;
@@ -1926,9 +2368,32 @@ export class YouTubeCaptionProvider {
     });
   }
 
+  #abortContextController() {
+    this.#contextAbortController?.abort();
+    this.#contextAbortController = null;
+  }
+
+  #shouldCombineContextAndVideoSummary(contextApiSetting) {
+    const {
+      combineContextAndVideoSummary = false,
+      aiContextSlug,
+      summaryApiSlug,
+    } = this.#setting;
+    return Boolean(
+      combineContextAndVideoSummary &&
+        aiContextSlug &&
+        aiContextSlug !== "-" &&
+        summaryApiSlug &&
+        summaryApiSlug !== "-" &&
+        aiContextSlug === summaryApiSlug &&
+        supportsCombinedContextSummaryStream(contextApiSetting)
+    );
+  }
+
   /**
    * 异步调用 AI 总结 API，提取视频的专有名词、主要大意及语境背景。
    * 提取的信息会保存在 docInfo.summary 中，为之后的翻译步骤提供上下文提示。
+   * 开启合并单次请求时，会在同一次流式调用中同时生成并缓存侧栏视频总结。
    *
    * @private
    * @param {Array<object>} flatEvents 展平后的原始字幕单词节点流。
@@ -1936,50 +2401,141 @@ export class YouTubeCaptionProvider {
    * @returns {Promise<void>}
    */
   async #enrichDocInfoWithAI(flatEvents, processingVersion) {
-    const { aiContextSlug, transApis } = this.#setting;
+    const {
+      aiContextSlug,
+      summaryApiSlug,
+      summaryPromptSlug = "default_video_summary",
+      transApis = [],
+      prompts = [],
+      to,
+    } = this.#setting;
 
     if (!aiContextSlug || aiContextSlug === "-") return;
-    if (this.#isStaleProcessing(processingVersion)) return;
+    if (this.#disposed) return;
 
     const contextApiSetting = transApis?.find(
       (api) => api.apiSlug === aiContextSlug
     );
     if (!contextApiSetting) return;
-    if (!API_SPE_TYPES.ai.has(contextApiSetting.apiType)) return;
+    if (
+      !API_SPE_TYPES.ai.has(contextApiSetting.apiType) &&
+      !supportsApiCapability(contextApiSetting, "summarize")
+    )
+      return;
 
-    const transcript = flatEvents
+    const fullTranscript = flatEvents
       .map((e) => e.text)
       .filter(Boolean)
-      .join(" ")
-      .slice(0, 8000);
+      .join(" ");
 
-    if (transcript.length < 200) return;
+    if (fullTranscript.length < 200) return;
+
+    // 超长视频上下文会抽样截断，跳过合并以避免把抽样版总结当成完整原稿缓存给侧栏。
+    const isSampled = fullTranscript.length > AI_CONTEXT_TRANSCRIPT_MAX_LENGTH;
+    const combineSummary =
+      !isSampled &&
+      this.#shouldCombineContextAndVideoSummary(contextApiSetting);
+    const transcript = sampleTranscriptForContext(fullTranscript);
 
     const videoId = this.#videoId;
+    if (!this.#docInfo || !Object.keys(this.#docInfo).length) {
+      this.#docInfo = getDocInfo();
+    }
     const docInfo = this.#docInfo;
+    if (!this.#contextAbortController) {
+      this.#contextAbortController = new AbortController();
+    }
+    const contextSignal = this.#contextAbortController.signal;
+    const title = docInfo.title || document.title;
+    const description = this.#fullDescription || docInfo.description || "";
 
     try {
       this.#playerUi.showNotification(this.#i18n("ai_context_analyzing"));
 
-      const summary = await apiSummarizeContext({
-        videoId,
-        title: docInfo.title,
-        description: this.#fullDescription || docInfo.description,
-        transcript,
-        apiSetting: contextApiSetting,
-      });
+      let summary = "";
+      if (combineSummary) {
+        const videoSummaryApiSetting =
+          transApis.find((api) => api.apiSlug === summaryApiSlug) ||
+          contextApiSetting;
+        const summaryPrompt =
+          prompts.find((p) => p.slug === summaryPromptSlug) ||
+          DEFAULT_SUMMARY_PROMPT;
+        let resolveContextReady;
+        const contextReadyPromise = new Promise((resolve) => {
+          resolveContextReady = resolve;
+        });
+        const applyContext = (ctx) => {
+          if (
+            ctx &&
+            videoId === this.#videoId &&
+            !this.#disposed &&
+            !contextSignal.aborted
+          ) {
+            docInfo.summary = ctx;
+            this.#captionContextEnriched = true;
+          }
+          resolveContextReady(ctx || "");
+        };
+        const combinedPromise = apiSummarizeContextAndVideo({
+          videoId,
+          title,
+          description,
+          transcript,
+          summaryTranscript: fullTranscript,
+          apiSetting: contextApiSetting,
+          videoSummaryApiSetting,
+          summaryPrompt,
+          // 复用解析后的有效目标语言，确保 toLang2 自动互译时合并总结与侧栏缓存键一致。
+          to: this.#resolveTargetLang() || to || "zh-CN",
+          signal: contextSignal,
+          onContextReady: (ctx) => {
+            // 流式收到完整 </context> 后立即放行翻译，不再等待后面的 <summary> 生成完毕。
+            applyContext(ctx);
+          },
+        });
+        void combinedPromise
+          .then((combined) => {
+            applyContext(combined?.context || "");
+          })
+          .catch((err) => {
+            resolveContextReady("");
+            if (err?.name === "AbortError") return;
+            logger
+              .child("subtitle")
+              .warn("Youtube Provider: AI context enrichment failed", err);
+          });
+        summary = await contextReadyPromise;
+      } else {
+        summary = await apiSummarizeContext({
+          videoId,
+          title,
+          description,
+          transcript,
+          apiSetting: contextApiSetting,
+          signal: contextSignal,
+        });
+      }
 
       if (
         summary &&
         videoId === this.#videoId &&
-        !this.#isStaleProcessing(processingVersion)
+        !this.#disposed &&
+        !contextSignal.aborted
       ) {
-        docInfo.summary = summary;
+        if (!this.#docInfo) this.#docInfo = {};
+        this.#docInfo.summary = summary;
+        this.#captionContextEnriched = true;
       }
     } catch (err) {
+      if (err?.name === "AbortError") return;
       logger
         .child("subtitle")
         .warn("Youtube Provider: AI context enrichment failed", err);
+    } finally {
+      // 不能仅判断 docInfo.summary（DOM 简介可能已填充该字段），应以 AI 上下文是否真正完成为准。
+      if (!this.#captionContextEnriched && videoId === this.#videoId) {
+        this.#captionContextPromise = null;
+      }
     }
   }
 
@@ -2000,13 +2556,18 @@ export class YouTubeCaptionProvider {
     if (!videoId || !flatEvents.length) return;
 
     const processingVersion = (this.#processingVersion += 1);
+    this.#processingId = null;
     this.#subtitleAbortController?.abort();
     this.#subtitleAbortController = new AbortController();
+    this.#abortContextController();
     this.#aiChunkScheduler = null;
     this.#destroyManager();
     clearMsgHistory(this.#setting.apiSlug);
     this.#docInfo = getDocInfo();
     this.#captionContextPromise = null;
+    this.#captionContextEnriched = false;
+    this.#contextAbortController?.abort();
+    this.#contextAbortController = null;
     await this.#ensureCaptionContext(processingVersion);
     if (this.#isStaleProcessing(processingVersion)) return;
     this.#processEvents({
@@ -2065,16 +2626,19 @@ export class YouTubeCaptionProvider {
     logger.child("subtitle").debug("Youtube Provider: Starting manager...");
 
     const processingVersion = this.#processingVersion;
+    const toLang = this.#resolveTargetLang();
     this.#managerInstance = new BilingualSubtitleManager({
       videoEl,
       formattedSubtitles: this.#subtitles,
       setting: {
         ...this.#setting,
+        toLang,
         managedTranslations: !!this.#asr?.active,
         ...(this.#asr?.active && {
-          toLang: this.#asrState.translationLanguage || this.#setting.toLang,
+          toLang: this.#asrState.translationLanguage || toLang,
         }),
         fromLang: this.#fromLang,
+        getTranslationConfig: () => this.#getHoverTranslationConfig(),
         docInfo: this.#docInfo,
         beforeTranslate: () => this.#ensureCaptionContext(processingVersion),
         onTranslationComplete: (cue) => {
@@ -2104,6 +2668,19 @@ export class YouTubeCaptionProvider {
     this.#playerUi.hideYtCaption();
   }
 
+  #getHoverTranslationConfig() {
+    // 复用解析后的有效目标语言（包含 toLang2 自动互译结果），避免悬停查词回退到未切换的 toLang。
+    const resolvedToLang = this.#resolveTargetLang();
+    const toLang = this.#asr?.active
+      ? this.#asrState.translationLanguage || resolvedToLang
+      : resolvedToLang;
+    return buildHoverTranslationConfig({
+      ...this.#setting,
+      fromLang: this.#fromLang,
+      toLang,
+    });
+  }
+
   #ensureSubtitleList() {
     const videoEl = this.#videoEl;
     if (!videoEl || this.#subtitleListManager || !this.#setting.autoTranslate)
@@ -2115,16 +2692,14 @@ export class YouTubeCaptionProvider {
       )
     )
       return;
+    // 与 #suggestAsrTab 共用判定，避免轮询/DOM 变化触发的 #ensureSubtitleList 在 Shorts 无字幕时自动弹出悬浮面板。
     const canRecommendAsr =
-      this.#acquisitionState.phase === "empty" &&
-      youtubeAsrSupported &&
-      !this.#asrDisabled &&
-      !!this.#asr?.service();
+      this.#acquisitionState.phase === "empty" && this.#canAutoRecommendAsr();
     // Only explicit opens may show an empty list before captions or an ASR recommendation.
-    // Starting ASR itself must not open the list, including when its first cues arrive.
     if (
       this.#subtitleListOverride !== true &&
-      (this.#asr?.active || (!this.#subtitles.length && !canRecommendAsr))
+      !this.#subtitles.length &&
+      !canRecommendAsr
     )
       return;
     this.#subtitleListManager = new YouTubeSubtitleList(videoEl, this.#i18n, {
@@ -2142,10 +2717,11 @@ export class YouTubeCaptionProvider {
       ),
       autoFavWord: this.#setting.autoFavWord === true,
       hoverLookupCloseDelay: this.#setting.hoverLookupCloseDelay,
+      getTranslationConfig: () => this.#getHoverTranslationConfig(),
       getSummaryConfig: () => ({
         summaryApiSlug: this.#setting.summaryApiSlug,
         summaryPromptSlug: this.#setting.summaryPromptSlug,
-        to: this.#setting.toLang || this.#setting.to || "zh-CN",
+        to: this.#resolveTargetLang() || this.#setting.to || "zh-CN",
         transApis: this.#setting.transApis || [],
         prompts: this.#setting.prompts || [],
       }),
@@ -2184,6 +2760,32 @@ export class YouTubeCaptionProvider {
     this.#subtitleListManager.updateCaptionState?.(this.#acquisitionState);
     this.#subtitleListManager.turnOnAutoSub();
     this.#playerUi.updateMenuProps();
+  }
+
+  /**
+   * 原生 CC 已关闭且不应继续翻译时，统一取消抓取/处理并销毁渲染器。
+   *
+   * @private
+   * @returns {void}
+   */
+  #stopForDisabledCc() {
+    this.#ccBlocked = true;
+    this.#playerUi.resetTaskFeedback();
+    this.#acquisitionVersion++;
+    this.#acquirer?.cancel();
+    this.#bridge?.clear();
+    this.#processingVersion++;
+    this.#processingId = null;
+    this.#subtitleAbortController?.abort();
+    this.#abortContextController();
+    this.#aiChunkScheduler = null;
+    this.#destroyManager();
+    this.#acquisitionState = {
+      ...this.#acquisitionState,
+      phase: "cc_off",
+      code: null,
+      cooldownUntil: this.#captionCooldownUntil,
+    };
   }
 
   /**

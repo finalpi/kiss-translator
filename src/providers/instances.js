@@ -1,4 +1,3 @@
-import { supportsSdkVersion } from "./sdk/version";
 import {
   PROVIDER_CAPABILITIES,
   providerError,
@@ -27,6 +26,9 @@ export function validateCapabilities(capabilities, { external = false } = {}) {
   for (const [name, descriptor] of Object.entries(capabilities)) {
     if (
       !PROVIDER_CAPABILITIES.includes(name) ||
+      (name !== "parseImage" &&
+        (descriptor?.includesTranslation !== undefined ||
+          descriptor?.includesLayout !== undefined)) ||
       (external && name === "speak") ||
       !descriptor ||
       typeof descriptor.handler !== "string" ||
@@ -44,7 +46,12 @@ export function validateCapabilities(capabilities, { external = false } = {}) {
           descriptor.inputModalities.some(
             (mode) => !["text", "image", "audio"].includes(mode)
           ))) ||
-      ["coordinates", "timestamps"].some(
+      [
+        "coordinates",
+        "timestamps",
+        "includesTranslation",
+        "includesLayout",
+      ].some(
         (key) =>
           descriptor[key] !== undefined && typeof descriptor[key] !== "boolean"
       ) ||
@@ -74,7 +81,17 @@ export function mergeSettingFields(shared = [], settings = []) {
       !field?.key ||
       !/^[A-Za-z_$][\w$]*$/.test(field.key) ||
       forbidden.has(field.key) ||
-      !["text", "password", "number", "boolean", "select"].includes(field.type)
+      !["text", "password", "number", "boolean", "select"].includes(
+        field.type
+      ) ||
+      (field.helpText !== undefined && typeof field.helpText !== "string") ||
+      (field.helpTextI18n !== undefined &&
+        (!field.helpTextI18n ||
+          typeof field.helpTextI18n !== "object" ||
+          Array.isArray(field.helpTextI18n) ||
+          Object.values(field.helpTextI18n).some(
+            (text) => typeof text !== "string"
+          )))
     ) {
       throw providerError("INVALID_MANIFEST", "Invalid setting field.");
     }
@@ -148,7 +165,6 @@ export function createServiceInstance(
   if (
     Object.hasOwn(manifest, "manifestVersion") ||
     Object.hasOwn(manifest, "rulesVersion") ||
-    !supportsSdkVersion(manifest.apiVersion) ||
     !apiSlug
   ) {
     throw providerError(
@@ -158,13 +174,10 @@ export function createServiceInstance(
   }
   assertPluginCompatibility(manifest);
   const service = manifest.services.find((item) => item.id === serviceId);
-  if (
-    !service ||
-    !["script", "declarative"].includes(service.implementation.kind)
-  ) {
+  if (!service || service.implementation?.kind !== "declarative") {
     throw providerError(
       "INVALID_MANIFEST",
-      "External service implementation must be script or declarative."
+      "External service implementation must be declarative."
     );
   }
   const capabilities = copy(service.capabilities);
@@ -187,6 +200,9 @@ export function createServiceInstance(
       defaultPrompts: copy(service.defaultPrompts),
     }),
     ...(service.modelField && { modelField: service.modelField }),
+    ...(service.allowCustomModel !== undefined && {
+      allowCustomModel: service.allowCustomModel,
+    }),
     ...(service.models && {
       models: copy(service.models),
       modelField: service.modelField || "model",
@@ -202,11 +218,7 @@ export function createServiceInstance(
       external: true,
     },
   };
-  if (service.implementation.kind === "script") {
-    if (typeof implementation !== "string" || !implementation.trim())
-      throw providerError("INVALID_MANIFEST", "Missing script source.");
-    provider.code = implementation;
-  } else provider.rules = copy(implementation);
+  provider.rules = copy(implementation);
   const candidate = {
     provider,
     pluginConfig: {
@@ -236,7 +248,8 @@ export function createServiceInstance(
       fields
         .filter((field) => isSettingVisible(field, enabled))
         .map((field) => ({ ...field, required: false })),
-      candidate.pluginConfig
+      candidate.pluginConfig,
+      provider
     ),
   };
   return {
@@ -273,7 +286,7 @@ export function projectInstanceConfig(instance) {
 }
 
 /** Create and edit use the same validation, so saving cannot bypass template constraints. */
-export function validateConfig(fields, values) {
+export function validateConfig(fields, values, service) {
   const config = {};
   for (const field of fields) {
     const value = values?.[field.key] ?? field.defaultValue;
@@ -308,6 +321,12 @@ export function validateConfig(fields, values) {
           "INVALID_CONFIG",
           `Invalid selection: ${field.key}`
         );
+      if (
+        service?.allowCustomModel === false &&
+        field.key === (service.modelField || "model") &&
+        !service.models?.some((model) => model.id === value)
+      )
+        throw providerError("INVALID_CONFIG", `Invalid model: ${field.key}`);
     }
   }
   return config;
@@ -332,16 +351,21 @@ export function getSettingOptions(field) {
 }
 
 export function validateModels(service, fields) {
-  if (service.models === undefined) return;
+  if (
+    service.allowCustomModel !== undefined &&
+    typeof service.allowCustomModel !== "boolean"
+  )
+    throw providerError("INVALID_MANIFEST", "Invalid allowCustomModel.");
+  if (service.models === undefined && service.allowCustomModel !== false)
+    return;
+  const field = fields.find(
+    (field) => field.key === (service.modelField || "model")
+  );
   if (
     !Array.isArray(service.models) ||
     !service.models.length ||
-    !fields.some(
-      (field) =>
-        field.key === (service.modelField || "model") &&
-        !field.isSecret &&
-        field.type === "text"
-    )
+    field?.type !== "text" ||
+    field.isSecret
   )
     throw providerError(
       "INVALID_MANIFEST",
@@ -358,6 +382,12 @@ export function validateModels(service, fields) {
       );
     ids.add(model.id);
   }
+  if (
+    service.allowCustomModel === false &&
+    field.defaultValue !== undefined &&
+    !ids.has(field.defaultValue)
+  )
+    throw providerError("INVALID_MANIFEST", "Default model must be in models.");
 }
 
 export function validateServiceConfig(
@@ -377,7 +407,8 @@ export function validateServiceConfig(
       (service.settings || []).filter((field) =>
         isSettingVisible(field, enabled)
       ),
-      values
+      values,
+      service
     ),
   };
   return config;
@@ -390,6 +421,8 @@ export function validatePermissions(permissions = {}, fields) {
     Array.isArray(permissions) ||
     (permissions.network !== undefined &&
       !Array.isArray(permissions.network)) ||
+    (permissions.originRewrite !== undefined &&
+      !Array.isArray(permissions.originRewrite)) ||
     (permissions.endpointFields !== undefined &&
       !Array.isArray(permissions.endpointFields))
   )
@@ -412,6 +445,28 @@ export function validatePermissions(permissions = {}, fields) {
       throw providerError(
         "INVALID_MANIFEST",
         "Network permissions require HTTP or HTTPS origins."
+      );
+  }
+  for (const origin of permissions.originRewrite || []) {
+    let url;
+    try {
+      url = new URL(origin);
+    } catch {
+      throw providerError(
+        "INVALID_MANIFEST",
+        "Origin rewriting requires complete HTTP or HTTPS origins."
+      );
+    }
+    if (
+      typeof origin !== "string" ||
+      url.origin !== origin ||
+      !["http:", "https:"].includes(url.protocol) ||
+      url.hostname.includes("*") ||
+      !(permissions.network || []).includes(origin)
+    )
+      throw providerError(
+        "INVALID_MANIFEST",
+        "Origin rewriting must be a subset of fixed network origins."
       );
   }
   for (const key of permissions.endpointFields || [])

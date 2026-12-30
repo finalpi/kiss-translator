@@ -17,6 +17,8 @@ jest.mock("../libs/docInfo", () => ({
 
 import {
   buildSubtitleSystemPrompt,
+  buildSubtitleUserPrompt,
+  compactUserMsgForHistory,
   detectSubtitleProtocol,
   formatIndexSubtitleEvents,
   handleSubtitle,
@@ -76,6 +78,9 @@ describe("handleSubtitle", () => {
 
     const init = fetchData.mock.calls[0][1];
     expect(JSON.parse(init.body).stream).toBe(false);
+    expect(fetchData.mock.calls[0][2]).toEqual(
+      expect.objectContaining({ maxRetries: 0 })
+    );
   });
 
   test("sends subtitle events as a pure JSON array without context wrappers", async () => {
@@ -419,6 +424,94 @@ describe("handleSubtitle", () => {
     expect(fetchData).toHaveBeenCalledTimes(1);
   });
 
+  test.each([
+    [
+      "TimeoutError",
+      Object.assign(new Error("Request timed out"), { name: "TimeoutError" }),
+    ],
+    ["timeout message", new Error("Stream request timed out")],
+    [
+      "internal AbortError",
+      new DOMException("The operation was aborted.", "AbortError"),
+    ],
+    ["HTTP 401", new Error("HTTP error! status: 401")],
+    ["HTTP 403", Object.assign(new Error("Forbidden"), { status: 403 })],
+    ["HTTP 422", Object.assign(new Error("Unprocessable"), { status: 422 })],
+  ])(
+    "does not fall back to fetchData when subtitle stream fails with %s",
+    async (_, streamError) => {
+      async function* failingStream() {
+        throw streamError;
+      }
+      fetchStream.mockReturnValueOnce(failingStream());
+
+      await expect(
+        handleSubtitle({
+          events,
+          from: "en",
+          to: "zh-CN",
+          apiSetting: getApiSetting(OPT_TRANS_OPENAI),
+          onSubtitleChunk: jest.fn(),
+        })
+      ).rejects.toBe(streamError);
+
+      expect(fetchData).not.toHaveBeenCalled();
+    }
+  );
+
+  test("does not fall back to fetchData if stream fails after emitting valid chunks", async () => {
+    const streamError = new Error("Unexpected stream disconnect");
+    async function* partialFailingStream() {
+      yield JSON.stringify({
+        choices: [
+          {
+            delta: {
+              content: '[{"s":0,"e":0,"o":"hello","t":"你好"}',
+            },
+          },
+        ],
+      });
+      throw streamError;
+    }
+    fetchStream.mockReturnValueOnce(partialFailingStream());
+    const onSubtitleChunk = jest.fn();
+
+    await expect(
+      handleSubtitle({
+        events,
+        from: "en",
+        to: "zh-CN",
+        apiSetting: getApiSetting(OPT_TRANS_OPENAI),
+        onSubtitleChunk,
+      })
+    ).rejects.toBe(streamError);
+
+    expect(onSubtitleChunk).toHaveBeenCalledTimes(1);
+    expect(fetchData).not.toHaveBeenCalled();
+  });
+
+  test("falls back to fetchData when stream fails before output due to stream-unsupported error", async () => {
+    const unsupportedError = Object.assign(
+      new Error("Streaming is not supported by this endpoint"),
+      { code: "STREAM_UNSUPPORTED" }
+    );
+    async function* unsupportedStream() {
+      throw unsupportedError;
+    }
+    fetchStream.mockReturnValueOnce(unsupportedStream());
+
+    const result = await handleSubtitle({
+      events,
+      from: "en",
+      to: "zh-CN",
+      apiSetting: getApiSetting(OPT_TRANS_OPENAI),
+      onSubtitleChunk: jest.fn(),
+    });
+
+    expect(fetchData).toHaveBeenCalledTimes(1);
+    expect(result).toHaveLength(1);
+  });
+
   test("realigns drifted indices on the non-stream path", async () => {
     const driftEvents = Array.from({ length: 10 }, (_, i) => ({
       start: i * 1000,
@@ -504,5 +597,81 @@ describe("buildSubtitleSystemPrompt", () => {
         aiTerms: "Flow: 工作流",
       })
     ).toContain("Video title|Video description|Video summary|formal|-");
+  });
+
+  test("buildSubtitleUserPrompt returns pure JSON without previousCues and prepends capped references with previousCues", () => {
+    const formattedEvents = [
+      { id: 0, text: "Next" },
+      { id: 1, text: "line" },
+    ];
+    expect(buildSubtitleUserPrompt({ formattedEvents })).toBe(
+      JSON.stringify(formattedEvents)
+    );
+    expect(buildSubtitleUserPrompt({ formattedEvents, previousCues: [] })).toBe(
+      JSON.stringify(formattedEvents)
+    );
+
+    const previousCues = Array.from({ length: 7 }, (_, i) => ({
+      text: `Sentence ${i + 1}`,
+      translation: i === 6 ? "" : `句子 ${i + 1}`,
+    }));
+    const prompt = buildSubtitleUserPrompt({ formattedEvents, previousCues });
+
+    expect(prompt).toContain("Previous translated subtitles (reference only");
+    expect(prompt).not.toContain("Sentence 1");
+    expect(prompt).not.toContain("Sentence 2");
+    expect(prompt).toContain("- Sentence 3 => 句子 3");
+    expect(prompt).toContain("- Sentence 6 => 句子 6");
+    expect(prompt).toContain("- Sentence 7");
+    expect(prompt).not.toContain("- Sentence 7 =>");
+    expect(prompt.endsWith(JSON.stringify(formattedEvents))).toBe(true);
+  });
+
+  test("compactUserMsgForHistory strips repeated context from content strings and parts arrays and falls back when empty", () => {
+    const docInfo = {
+      title: "NebulaCore Overview",
+      description: "Architecture walkthrough",
+      summary: "Key terms: NebulaCore -> 星云核心",
+    };
+
+    const compactedContent = compactUserMsgForHistory(
+      {
+        role: "user",
+        content:
+          "Title: NebulaCore Overview\nDescription: Architecture walkthrough\nSummary: Key terms: NebulaCore -> 星云核心\n\nTranslate this line.",
+      },
+      docInfo
+    );
+    expect(compactedContent).toEqual({
+      role: "user",
+      content: "Translate this line.",
+    });
+
+    const compactedParts = compactUserMsgForHistory(
+      {
+        role: "user",
+        parts: [
+          {
+            text: "Title: NebulaCore Overview\nSummary: Key terms: NebulaCore -> 星云核心\n\nActual payload",
+          },
+          { inlineData: { mimeType: "text/plain", data: "abc" } },
+        ],
+      },
+      docInfo
+    );
+    expect(compactedParts).toEqual({
+      role: "user",
+      parts: [
+        { text: "Actual payload" },
+        { inlineData: { mimeType: "text/plain", data: "abc" } },
+      ],
+    });
+
+    const onlyContext = {
+      role: "user",
+      content:
+        "Title: NebulaCore Overview\nDescription: Architecture walkthrough\nSummary: Key terms: NebulaCore -> 星云核心",
+    };
+    expect(compactUserMsgForHistory(onlyContext, docInfo)).toEqual(onlyContext);
   });
 });

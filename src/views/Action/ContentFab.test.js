@@ -1,4 +1,18 @@
 jest.mock("../../components/TouchTranslateControl", () => () => null);
+// isShadowMenu prop 锁：partial mock Dialog 捕获 props，断言
+// disableEnforceFocus 与容器上下文匹配。其他用例仍走真实 Dialog 渲染。
+const mockDialogProps = { latest: null };
+jest.mock("@mui/material/Dialog", () => {
+  const actual = jest.requireActual("@mui/material/Dialog");
+  const React = require("react");
+  return {
+    __esModule: true,
+    default: React.forwardRef(function DialogProbe(props, ref) {
+      mockDialogProps.latest = props;
+      return React.createElement(actual.default, { ...props, ref });
+    }),
+  };
+});
 /* eslint-disable testing-library/no-container, testing-library/no-unnecessary-act */
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -12,6 +26,7 @@ import {
   MSG_TRANS_TOGGLE_STYLE,
   MSG_TRANSBOX_TOGGLE,
   MSG_IMAGE_SCREENSHOT,
+  MSG_AREA_SELECT_TRANSLATE,
 } from "../../config";
 import { sendBgMsg } from "../../libs/msg";
 import { useFab } from "../../hooks/Fab";
@@ -151,6 +166,30 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     );
   });
 
+  test("hides visibility controls on touch devices even when temporarily shown", () => {
+    useFab.mockReturnValue({ fab: { isHide: true }, updateFab });
+    render();
+    clickFab();
+    expect(container.querySelector('[role="menuitemcheckbox"]')).toBeNull();
+    expect(menuItems().map((item) => item.textContent)).not.toContain(
+      "touch_paragraph"
+    );
+  });
+
+  test("unmounting leaves no state-update warnings on the ref path", () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render();
+      act(() => root.unmount());
+      // 卸载链路不得有状态更新告警：ref 卸载回调只清锚点，不触发 setState。
+      expect(errorSpy.mock.calls).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+      // 本用例已自行卸载，重建空根供 afterEach 统一卸载，避免二次卸载噪声。
+      root = createRoot(container);
+    }
+  });
+
   test("localizes the screenshot menu item in English", () => {
     useI18n.mockReturnValue(newI18n("en"));
     render();
@@ -167,6 +206,11 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     render();
     expect(menuItems()).toHaveLength(0);
     expect(fab().getAttribute("aria-expanded")).toBe("false");
+    // The menu trigger keeps native button semantics; aria-expanded carries state.
+    expect(fab().getAttribute("role")).toBeNull();
+    expect(fab().getAttribute("aria-checked")).toBeNull();
+    expect(fab().getAttribute("type")).toBe("button");
+    expect(fab().classList.contains("kt-content-fab--x")).toBe(false);
     const speedDialIcon = fab().querySelector(".MuiSpeedDialIcon-root");
     expect(fab().querySelectorAll(".MuiSpeedDialIcon-root svg")).toHaveLength(
       2
@@ -181,6 +225,8 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     clickFab();
 
     expect(fab().getAttribute("aria-expanded")).toBe("true");
+    expect(fab().getAttribute("aria-checked")).toBeNull();
+    expect(fab().classList.contains("kt-content-fab--x")).toBe(true);
     expect(fab().id).toBe("kt-content-fab-button");
     expect(fab().getAttribute("aria-controls")).toBe("kt-content-fab-menu");
     const menu = container.querySelector("#kt-content-fab-menu");
@@ -193,13 +239,12 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     }
     expect(menuItems().map((item) => item.textContent)).toEqual([
       "popup_translate_page",
-      "text_style_alt",
-      "selection_translate",
+      "fab_toggle_style",
+      "fab_open_translation",
       "image_screenshot_translate",
+      "area_select_translate",
       "open_menu",
       "open_setting",
-      "touch_paragraph",
-      "fab_turn_off",
     ]);
     expect(fab().querySelectorAll(".MuiSpeedDialIcon-root svg")).toHaveLength(
       2
@@ -227,8 +272,9 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     [0, MSG_TRANS_TOGGLE],
     [1, MSG_TRANS_TOGGLE_STYLE],
     [2, MSG_OPEN_TRANBOX],
-    [4, MSG_POPUP_TOGGLE],
+    [5, MSG_POPUP_TOGGLE],
     [3, MSG_IMAGE_SCREENSHOT],
+    [4, MSG_AREA_SELECT_TRANSLATE],
   ])("menu item %i dispatches its action and closes", (index, action) => {
     render();
     clickFab();
@@ -238,19 +284,6 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     expect(processActions).toHaveBeenCalledWith({ action });
     expect(menuItems()).toHaveLength(0);
     expect(focusRoot.activeElement).toBe(fab());
-  });
-
-  test("pointer menu actions do not leave focus pinned to the FAB", () => {
-    render();
-    clickFab();
-    act(() =>
-      menuItems()[0].dispatchEvent(
-        new MouseEvent("click", { bubbles: true, detail: 1 })
-      )
-    );
-    expect(menuItems()).toHaveLength(0);
-    expect(focusRoot.activeElement).not.toBe(fab());
-    expect(processActions).toHaveBeenCalledWith({ action: MSG_TRANS_TOGGLE });
   });
 
   test.each(["Escape", "Tab"])(
@@ -289,7 +322,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     expect(menuItems()[2].getAttribute("aria-disabled")).toBe("true");
     act(() => menuItems()[2].click());
     expect(processActions).not.toHaveBeenCalled();
-    expect(menuItems()).toHaveLength(8);
+    expect(menuItems()).toHaveLength(7);
 
     pressMenuKey("ArrowDown");
     expect(focusRoot.activeElement).toBe(menuItems()[1]);
@@ -344,11 +377,11 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     pressMenuKey("ArrowUp");
     expect(focusRoot.activeElement).toBe(menuItems()[1]);
     expect(pressMenuKey("End").defaultPrevented).toBe(true);
-    expect(focusRoot.activeElement).toBe(menuItems()[7]);
+    expect(focusRoot.activeElement).toBe(menuItems()[6]);
     pressMenuKey("ArrowDown");
     expect(focusRoot.activeElement).toBe(menuItems()[0]);
     pressMenuKey("ArrowUp");
-    expect(focusRoot.activeElement).toBe(menuItems()[7]);
+    expect(focusRoot.activeElement).toBe(menuItems()[6]);
     expect(pressMenuKey("Home").defaultPrevented).toBe(true);
     expect(focusRoot.activeElement).toBe(menuItems()[0]);
     expect(processActions).not.toHaveBeenCalled();
@@ -359,11 +392,11 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     clickFab();
 
     expect(pressMenuKey("o").defaultPrevented).toBe(true);
-    expect(focusRoot.activeElement).toBe(menuItems()[4]);
-    pressMenuKey("o");
     expect(focusRoot.activeElement).toBe(menuItems()[5]);
     pressMenuKey("o");
-    expect(focusRoot.activeElement).toBe(menuItems()[4]);
+    expect(focusRoot.activeElement).toBe(menuItems()[6]);
+    pressMenuKey("o");
+    expect(focusRoot.activeElement).toBe(menuItems()[5]);
   });
 
   test("matches typed prefixes after the first character", () => {
@@ -374,7 +407,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
       pressMenuKey(key);
     }
 
-    expect(focusRoot.activeElement).toBe(menuItems()[5]);
+    expect(focusRoot.activeElement).toBe(menuItems()[6]);
     expect(processActions).not.toHaveBeenCalled();
   });
 
@@ -384,11 +417,11 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     render();
     clickFab();
     pressMenuKey("o");
-    expect(focusRoot.activeElement).toBe(menuItems()[4]);
+    expect(focusRoot.activeElement).toBe(menuItems()[5]);
 
     pressMenuKey("Escape");
     clickFab();
-    pressMenuKey("t");
+    pressMenuKey("f");
 
     expect(focusRoot.activeElement).toBe(menuItems()[1]);
   });
@@ -397,7 +430,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     render();
     clickFab();
 
-    act(() => menuItems()[5].click());
+    act(() => menuItems()[6].click());
 
     expect(sendBgMsg).toHaveBeenCalledWith(MSG_OPEN_OPTIONS);
     expect(processActions).not.toHaveBeenCalled();
@@ -405,6 +438,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
   });
 
   test("saves only the hide preference and shows a themed reminder before hiding", async () => {
+    Object.defineProperty(navigator, "maxTouchPoints", { value: 0 });
     let finishSave;
     updateFab.mockReturnValue(new Promise((resolve) => (finishSave = resolve)));
     render();
@@ -439,6 +473,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
   });
 
   test("a temporarily shown FAB can restore the always-show preference", async () => {
+    Object.defineProperty(navigator, "maxTouchPoints", { value: 0 });
     useFab.mockReturnValue({ fab: { isHide: true }, updateFab });
     render({ isHide: true });
     clickFab();
@@ -458,6 +493,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
   });
 
   test("keeps the FAB and menu available if saving the preference fails", async () => {
+    Object.defineProperty(navigator, "maxTouchPoints", { value: 0 });
     updateFab.mockRejectedValue(new Error("Storage unavailable"));
     render();
     clickFab();
@@ -478,6 +514,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
   test.each([false, true])(
     "toggles the effective page preference for a matching exception (global hide: %s)",
     async (isHide) => {
+      Object.defineProperty(navigator, "maxTouchPoints", { value: 0 });
       const stored = { isHide, hideExceptionList: "*", size: 72 };
       useFab.mockReturnValue({ fab: stored, updateFab });
       render({ ...stored, isHide: !isHide });
@@ -509,6 +546,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
   test.each(["Escape", "backdrop"])(
     "dismissing the shortcut reminder with %s hides the FAB",
     async (dismissal) => {
+      Object.defineProperty(navigator, "maxTouchPoints", { value: 0 });
       render();
       clickFab();
       await act(async () => menuItems().at(-1).click());
@@ -569,7 +607,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
   test("switching to the panel action dismisses the menu and does not restore it later", () => {
     render();
     clickFab();
-    expect(menuItems()).toHaveLength(8);
+    expect(menuItems()).toHaveLength(7);
 
     render({ fabClickAction: 2 });
     expect(menuItems()).toHaveLength(0);
@@ -578,7 +616,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     expect(processActions).not.toHaveBeenCalled();
 
     clickFab();
-    expect(menuItems()).toHaveLength(8);
+    expect(menuItems()).toHaveLength(7);
   });
 
   test.each([0, 1, 2])(
@@ -608,19 +646,19 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     expect(draggableProps.expanded).toBe(true);
 
     act(() => draggableProps.onStart());
-    expect(menuItems()).toHaveLength(8);
+    expect(menuItems()).toHaveLength(7);
     act(() => draggableProps.onMove());
 
     expect(menuItems()).toHaveLength(0);
     expect(draggableProps.expanded).toBe(false);
-    expect(focusRoot.activeElement).not.toBe(fab());
+    expect(focusRoot.activeElement).toBe(fab());
     clickFab();
     expect(menuItems()).toHaveLength(0);
     expect(processActions).not.toHaveBeenCalled();
 
     act(() => draggableProps.onStart());
     clickFab();
-    expect(menuItems()).toHaveLength(8);
+    expect(menuItems()).toHaveLength(7);
     expect(draggableProps.expanded).toBe(true);
   });
 
@@ -640,7 +678,7 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
   test("entering video fullscreen closes an open menu", () => {
     render();
     clickFab();
-    expect(menuItems()).toHaveLength(8);
+    expect(menuItems()).toHaveLength(7);
 
     mockIsVideoFullscreen = true;
     act(() =>
@@ -648,5 +686,31 @@ describe.each(["document", "shadow root"])("ContentFab in %s", (context) => {
     );
 
     expect(menuItems()).toHaveLength(0);
+  });
+
+  test("disableEnforceFocus is conditional on isShadowMenu", async () => {
+    // isShadowMenu prop 锁：通过 partial mock Dialog 捕获 props，
+    // 断言 disableEnforceFocus 与容器上下文匹配（shadow=true, document=false）。
+    mockDialogProps.latest = null;
+    Object.defineProperty(navigator, "maxTouchPoints", { value: 0 });
+
+    // 触发 notice dialog（hide-toggle 流程）：保存 promise 就地落定并等待
+    // 异步保存引发的 setNotice 重渲染完成，再检查捕获到的 props。
+    let finishSave;
+    const savePromise = new Promise((resolve) => (finishSave = resolve));
+    updateFab.mockReturnValue(savePromise);
+    render();
+    clickFab();
+    const toggle = menuItems().at(-1);
+    act(() => toggle.click());
+    await act(async () => {
+      finishSave();
+      await savePromise;
+    });
+
+    // 先断言 Dialog 实际处于打开态，确保后续断言针对真正打开的 notice Dialog
+    expect(mockDialogProps.latest?.open).toBe(true);
+    const expectedValue = context === "shadow root";
+    expect(mockDialogProps.latest.disableEnforceFocus).toBe(expectedValue);
   });
 });

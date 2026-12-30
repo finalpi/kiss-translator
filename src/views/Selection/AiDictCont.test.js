@@ -62,6 +62,34 @@ jest.mock("./CopyBtn", () => {
     );
 });
 
+jest.mock("./FavBtn", () => {
+  const React = require("react");
+
+  return {
+    __esModule: true,
+    default: ({ word, source, autoCollect }) =>
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-testid": "ai-dict-fav",
+          "data-word": word,
+          "data-source-sentence": source?.sentence || "",
+          "data-source-url": source?.url || "",
+          "data-auto-collect": String(autoCollect),
+        },
+        "favorite"
+      ),
+    AutoFavWord: ({ word, source }) =>
+      React.createElement("span", {
+        "data-testid": "auto-fav-word",
+        "data-word": word,
+        "data-source-sentence": source?.sentence || "",
+        "data-source-url": source?.url || "",
+      }),
+  };
+});
+
 async function flushEffects() {
   await act(async () => {
     await Promise.resolve();
@@ -154,6 +182,38 @@ describe("AiDictCont", () => {
       copyButton.compareDocumentPosition(speechButton) &
         Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
+    expect(container.querySelector("[data-testid='ai-dict-fav']")).toBeNull();
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  test("renders favorite button next to copy and speech when canFavorite is enabled", async () => {
+    apiDict.mockResolvedValueOnce("## library\n\n- book room");
+    const source = {
+      sentence: "The library is open.",
+      url: "https://example.com/article",
+    };
+
+    const { container, root } = renderAiDictCont({
+      canFavorite: true,
+      source,
+    });
+    await flushEffects();
+
+    const speechButton = container.querySelector("[data-testid='browser-tts']");
+    const favButton = container.querySelector("[data-testid='ai-dict-fav']");
+
+    expect(favButton).not.toBeNull();
+    expect(favButton.dataset.word).toBe("library");
+    expect(favButton.dataset.sourceSentence).toBe(source.sentence);
+    expect(favButton.dataset.sourceUrl).toBe(source.url);
+    expect(favButton.dataset.autoCollect).toBe("false");
+    expect(
+      speechButton.compareDocumentPosition(favButton) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
 
     act(() => {
       root.unmount();
@@ -165,6 +225,30 @@ describe("AiDictCont", () => {
     await flushEffects();
 
     expect(container.querySelector("[data-testid='browser-tts']")).toBeNull();
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  test("mounts AutoFavWord immediately while loading when canFavorite is enabled", () => {
+    apiDict.mockReturnValueOnce(new Promise(() => {}));
+    const source = {
+      sentence: "The library is open.",
+      url: "https://example.com/article",
+    };
+
+    const { container, root } = renderAiDictCont({
+      text: "loading-word",
+      canFavorite: true,
+      source,
+    });
+
+    const autoFav = container.querySelector("[data-testid='auto-fav-word']");
+    expect(autoFav).not.toBeNull();
+    expect(autoFav.dataset.word).toBe("loading-word");
+    expect(autoFav.dataset.sourceSentence).toBe(source.sentence);
+    expect(container.querySelector("[data-testid='ai-dict-fav']")).toBeNull();
 
     act(() => {
       root.unmount();
@@ -265,6 +349,63 @@ describe("AiDictCont", () => {
     await flushEffects();
 
     expect(apiDict).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain(
+      "Provider invocation timed out."
+    );
+    expect(container.querySelector("h2")?.textContent).toContain("library");
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  test("resends the request when the host requestRevision collides with the local retry counter", async () => {
+    // 场景：请求失败 → 用户点本地重试（本地计数 0→1）→ 重试再次失败 →
+    // 宿主提交链递增 requestRevision 至 1（与本地计数同值）。宿主同步
+    // effect 必须让本地计数继续自增触发重试；若用宿主值直接赋值，
+    // setState 同值无变化，请求 effect 不重跑，重试被吞。
+    apiDict
+      .mockRejectedValueOnce(new Error("Provider invocation timed out."))
+      .mockRejectedValueOnce(new Error("Provider invocation timed out."))
+      .mockResolvedValueOnce("## library\n\n- book room");
+
+    const { container, root } = renderAiDictCont();
+    await flushEffects();
+
+    expect(apiDict).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Provider invocation timed out.");
+
+    // 本地重试按钮：本地计数 0→1，重试再次失败。
+    act(() => {
+      container
+        .querySelector('button[title="popup_text_retry"]')
+        ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushEffects();
+
+    expect(apiDict).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Provider invocation timed out.");
+
+    // 宿主 requestRevision 0→1，与本地计数同值：仍必须重发请求。
+    act(() => {
+      root.render(
+        <AiDictCont
+          text="library"
+          fromLang="en"
+          toLang="zh-CN"
+          context="The library is open."
+          apiSetting={{
+            apiSlug: "openai",
+            apiType: "OpenAI",
+            dictPrompt: "prompt",
+          }}
+          requestRevision={1}
+        />
+      );
+    });
+    await flushEffects();
+
+    expect(apiDict).toHaveBeenCalledTimes(3);
     expect(container.textContent).not.toContain(
       "Provider invocation timed out."
     );

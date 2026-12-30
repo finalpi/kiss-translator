@@ -12,8 +12,10 @@ import FormHelperText from "@mui/material/FormHelperText";
 import InputLabel from "@mui/material/InputLabel";
 import IconButton from "@mui/material/IconButton";
 import Typography from "@mui/material/Typography";
-import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
-import DragIndicatorRoundedIcon from "@mui/icons-material/DragIndicatorRounded";
+import {
+  CloseRoundedIcon,
+  DragIndicatorRoundedIcon,
+} from "../../components/icons";
 import Logo from "../../components/Logo";
 
 import {
@@ -30,6 +32,7 @@ import {
   getAllTranslationPromptOptions,
   getPromptDisplayName,
   getVlmPromptOptions,
+  resolveVlmPromptSlug,
 } from "../../config/prompt";
 
 export function ImageTranslateSettings({
@@ -103,6 +106,10 @@ export function ImageTranslateSettings({
     (api) => api.apiSlug === scene.recognitionService?.apiSlug
   );
   const vlmPrompts = getVlmPromptOptions(prompts, recognitionApi);
+  const vlmPromptSlug = resolveVlmPromptSlug(
+    scene.vlmPromptSlug,
+    recognitionApi
+  );
 
   // 保留 Shadow DOM 样式，同时避开面板滚动区的裁切与拖拽层的变换。
   const selectMenuProps = useMemo(
@@ -182,7 +189,14 @@ export function ImageTranslateSettings({
         </FormControl>
 
         {/* 翻译服务 */}
-        <FormControl size="small" fullWidth>
+        <FormControl
+          size="small"
+          fullWidth
+          title={i18n(
+            "image_api_desc",
+            "翻译原文；图片解析已返回有效译文时自动跳过"
+          )}
+        >
           <InputLabel>{i18n("translation_service", "翻译服务")}</InputLabel>
           <Select
             label={i18n("translation_service", "翻译服务")}
@@ -225,7 +239,9 @@ export function ImageTranslateSettings({
             MenuProps={selectMenuProps}
           >
             <MenuItem value="">
-              <em>{i18n("image_setting_layout_none", "不启用")}</em>
+              <em>
+                {i18n("image_setting_layout_none", "不调用独立界面分析服务")}
+              </em>
             </MenuItem>
             {layoutServices.map((api) => (
               <MenuItem key={api.apiSlug} value={api.apiSlug}>
@@ -264,13 +280,13 @@ export function ImageTranslateSettings({
         {scene.recognitionService?.capability === "parseImage" && (
           <FormControl size="small" fullWidth>
             <InputLabel shrink>
-              {i18n("plugin_image_recognition_prompt", "识别提示词")}
+              {i18n("plugin_image_recognition_prompt", "视觉解析提示词")}
             </InputLabel>
             <Select
-              label={i18n("plugin_image_recognition_prompt", "识别提示词")}
+              label={i18n("plugin_image_recognition_prompt", "视觉解析提示词")}
               value={
-                vlmPrompts.some((p) => p.slug === scene.vlmPromptSlug)
-                  ? scene.vlmPromptSlug
+                vlmPrompts.some((p) => p.slug === vlmPromptSlug)
+                  ? vlmPromptSlug
                   : ""
               }
               displayEmpty
@@ -289,8 +305,8 @@ export function ImageTranslateSettings({
                 </MenuItem>
               ))}
             </Select>
-            {scene.vlmPromptSlug &&
-              !vlmPrompts.some((p) => p.slug === scene.vlmPromptSlug) && (
+            {vlmPromptSlug &&
+              !vlmPrompts.some((p) => p.slug === vlmPromptSlug) && (
                 <FormHelperText>
                   {i18n(
                     "plugin_prompt_unavailable",

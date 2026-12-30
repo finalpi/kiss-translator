@@ -8,24 +8,11 @@
 
 一个简约、开源的 [双语对照翻译扩展 & 油猴脚本](https://github.com/fishjar/kiss-translator)。
 
-## finalpi 分支的独特修改
+<a href="https://www.bilibili.com/video/BV17rUhzxESo">
+  <img src="docs/images/bilibili-tutorial.jpg" width="640" alt="在 B 站观看简约翻译功能介绍与使用教程（2 分 24 秒）" />
+</a>
 
-本仓库是 [finalpi/kiss-translator](https://github.com/finalpi/kiss-translator)，基于上游 fishjar/kiss-translator 继续维护，保留原项目许可证和署名。以下是本 fork 增加的功能；源码中的新功能以实际发布版本为准。
-
-- **收藏词形关联高亮**：收藏默认词典中的词头时，同时保存词典已返回的英文词形。例如收藏 `weed` 可关联 `weeds`，收藏 `compost` 可关联 `composts / composting / composted`。这些形式共用一个收藏条目，按完整词匹配、忽略大小写，悬浮查词关联到收藏词头；取消收藏会移除关联高亮。如果某个词形也被单独收藏，优先关联其独立条目。
-  - 当前复用必应词典已展示的词形，不额外联网查询、不猜测词尾，也不按上下文区分词性。复数、时态等词典返回形式均可关联。
-  - 已有收藏在默认词典面板中再次使用必应查询时会自动补齐词形，无需删除重收藏。没有词形数据的词典、AI 词典收藏或导入条目仍支持原词高亮；不自动批量查询历史收藏。
-  - 词形保存在生词本条目的 `forms` 字段中，随现有生词本同步传递，不增加重复单词条目。请启用页面的生词高亮功能；其他已打开页面可刷新以载入新的词形数据。
-- **Firefox 非公开签名与自动更新**：使用独立 ID `finalpi@outlook.com`，发布签名 XPI 和带 SHA-256 的更新清单；支持从已批准的 AMO 版本恢复发布。首次需要安装此 fork 的签名版，后续通过统一更新地址更新。详见 [Firefox 发布说明](docs/firefox-release.md)。
-- **Firefox 数据声明与同步授权**：提供数据传输说明，并在设置同步、规则分享前检查可撤销的数据授权。详见 [隐私说明](docs/firefox-privacy.md)。
-- **统一跨 iframe 划词浮层**：正文在 iframe 内时，逐层转换选区与鼠标坐标，并由最外层页面统一显示划词按钮和翻译面板，适用于 EPUB 阅读器和其他嵌套页面，不按网站域名特判。支持普通缩放、边框偏移及嵌套 frame；外层未启用插件或桥接不可用时回退到本层。滚动清理旧按钮，frame 移除时清理旧面板；输入框自动聚焦禁止滚动，以减少分页阅读位置跳动。
-  - 初始化时为空的 iframe 会继续等待正文，后续章节文字插入后启动翻译器，避免动态阅读页面永久缺少段落翻译能力；空白包装 frame 仍保留划词转发。
-  - `about:srcdoc / about:blank / blob / data` 正文按创建页面的地址匹配站点规则，避免接口和语言配置落回无关默认值；普通 HTTP iframe 保留自己的规则。启用点击外部关闭时，在页面或 iframe 外部区域按下一次即可收起面板，即使阅读器原生遮罩拦截点击或旧选区尚未清除；翻译框及划词按钮内部操作保留。
-  - 扩展中的 iframe 后创建、换章或重建时，读取经过当前顶层文档身份验证的网页翻译开关；继承型正文同步当前翻译服务与源/目标语言，避免遗漏先前的开启指令。未手动操作网页翻译时保留各 frame 自己的规则；迟到的同步响应不会覆盖新的操作或已销毁的运行时。
-  - 开启“翻译框跟随选中文本”后，依次尝试下、上、右、左侧显示，避免面板遮挡选词；空间不足时仅限制本次面板尺寸并在内部滚动，不覆盖保存的尺寸。面板内查词保持位置，窗口缩放时重新检查可用空间。
-- **词典发音补位**：必应词典保留已有释义、词形、音标与音频，仅在英/美发音字段缺失时查询同一词条的有道数据补齐。必应音频加载失败时切换到有道发音；缺少音标不再显示空方括号，补充数据不可用时保留必应结果。
-
-[kiss-translator.webm](https://github.com/fishjar/kiss-translator/assets/1157624/f7ba8a5c-e4a8-4d5a-823a-5c5c67a0a47f)
+[简约翻译功能介绍与使用教程（B 站，02:24）](https://www.bilibili.com/video/BV17rUhzxESo)
 
 ## 感谢以下赞助商对本项目的支持
 
@@ -54,13 +41,13 @@
 
 ### 翻译场景与交互
 
-- **多场景覆盖**：支持网页双语对照翻译、输入框即时翻译、划词查词与鼠标悬停翻译；完美支持富文本排版、自定义译文样式，并支持「仅显示译文（隐藏原文）」。
+- **多场景覆盖**：支持网页双语对照翻译、输入框即时翻译、划词查词、鼠标悬停翻译，以及网页图片翻译与区域截图翻译。网页图片可通过悬停按钮或浏览器扩展的右键菜单翻译。支持富文本排版、自定义译文样式和「仅显示译文（隐藏原文）」。
 - **查词与对比面板**：提供翻译浮窗与独立对比窗口，支持多个翻译服务横向对照、柯林斯/内置英文词典查词与生词本收藏，支持可选的剪贴板自动翻译。
-- **YouTube 双语字幕**：支持基础智能合并算法与 AI 语义断句，提供自定义字幕样式、完整对照列表、字幕悬停查词、生词收藏以及基于字幕的 AI 视频总结。
+- **YouTube 双语字幕**：支持基础智能合并算法、AI 语义断句与 ASR 语音转写生成字幕，提供自定义字幕样式、完整对照列表、字幕悬停查词、生词收藏以及基于字幕的 AI 视频总结。
 
 ### 服务配置与接口插件
 
-- **海量内置服务**：涵盖主流传统与 AI 翻译服务，包括 Google、Microsoft、Baidu、Tencent、Volcengine、DeepL/DeepLX，以及 OpenAI、Gemini、Claude、Ollama、DeepSeek、OpenRouter、OrcaRouter、Requesty、AzureAI、CloudflareAI，并支持 Chrome 浏览器内置 AI 与本地 AI。
+- **海量内置服务**：涵盖主流传统与 AI 翻译服务，包括 Google、Microsoft、Baidu、Tencent、Volcengine、Yandex、DeepL/DeepLX、Qwen-MT，以及 OpenAI、Gemini、Claude、Ollama、DeepSeek、SiliconFlow、AliyunBailian、OpenRouter、OrcaRouter、Requesty、AzureAI、CloudflareAI 等，并支持 Chrome 浏览器内置 AI 与本地 AI。
 - **按能力自由选用**：按文本翻译、词典查词、字幕断句、OCR 识别、语音合成等能力独立配置服务与模型参数；根据模型能力无缝支持批量聚合翻译、流式输出、上下文记忆对话、AI 专业术语及思考链（Reasoning）配置。
 - **接口插件体系**：官方与外部插件分列表展示，点击联网安装；也可通过 ZIP、本地文件夹、GitHub 项目根地址或 HTTPS 链接导入。请求受声明的网络范围限制，支持手动更新及配置实例升级。
 - **开放自定义协议**：任意非标准 API 均可通过插件实现对接。详细开发指引请参阅 [插件开发指南](https://github.com/fishjar/kiss-translator-plugins/blob/main/docs/plugin-development-guide.md)、[OpenAI 兼容协议插件](https://github.com/fishjar/kiss-translator-plugins/blob/main/plugins/openai-compatible-bundle/README.md) 和 [DeepSeek 插件](https://github.com/fishjar/kiss-translator-plugins/blob/main/plugins/deepseek/README.md)。
@@ -82,14 +69,14 @@
 
 - **智能与自定义规则**：支持网页内容自动识别扫描；提供可视化元素选取器，支持草稿编辑、撤销/重做、翻译范围高亮预览；支持规则订阅、导出分享及个人专业术语库。
 - **配置管理与测试套件**：提供设置全局搜索、系统提示词模板管理、服务连通性测试工具、术语库与字幕断句调试工具。
-- **多端数据同步**：支持通过 [KISS-Worker](https://github.com/fishjar/kiss-worker)（基于 Cloudflare Workers 或 Docker 自建）或标准 WebDAV 协议进行全量配置跨设备同步。
-- **自定义全局快捷键**：
-  - `Alt+Q`：开启/切换网页翻译
-  - `Alt+D`：打开独立翻译窗口
-  - `Alt+K`：打开设置浮窗
-  - `Alt+S`：打开翻译弹窗 / 翻译选中文字
-  - `Alt+O`：直接打开完整设置页
-  - `Alt+I`：翻译当前光标所在输入框
+- **多端数据同步**：支持通过 [KISS-Worker](https://github.com/fishjar/kiss-worker)（基于 Cloudflare Workers 或 Docker 自建）、标准 WebDAV 协议、GitHub Gist 或 S3 兼容对象存储（如 AWS S3、Cloudflare R2、MinIO）进行全量配置跨设备同步，并支持同步数据加密。
+- **默认快捷键**（更多扩展命令如截图翻译、仅显示译文、打开完整设置页等可在浏览器扩展快捷键页自定义绑定）：
+  - `Alt+Q`：开启/切换网页翻译（扩展全局默认）
+  - `Alt+D`：打开独立翻译窗口（扩展全局默认）
+  - `Alt+K`：打开设置浮窗（扩展全局默认）
+  - `Alt+S`：打开翻译弹窗 / 翻译选中文字（扩展全局默认）
+  - `Alt+I`：翻译当前光标所在输入框（页面内快捷键）
+  - `Alt+O`：打开完整设置页（页面/油猴默认；扩展全局可在浏览器快捷键页绑定）
 
 ## 快速上手
 
@@ -101,7 +88,8 @@
 
 ### 进阶功能上手
 
-- **使用接口插件**：在「接口插件」页面导入 ZIP 文件、文件夹或 GitHub/HTTPS 仓库链接，完成权限检查并授权；随后在「服务配置 → 添加 → 外部插件」中创建服务实例并配置使用。（注：授权属于本机状态，同步到新设备后需重新授权）。
+- **使用声明式接口插件**：在「接口插件」页面从官方/社区目录安装、输入 HTTPS JSON / GitHub 链接，或直接导入本地单文件 `manifest.json`（纯声明式配置，零外部可执行脚本）；随后在「服务配置 → 添加 → 外部插件」中创建服务实例并配置使用。（注：授权属于本机状态，同步到新设备后需重新授权）。
+- **隐私权政策**：详见 [PRIVACY.zh-CN.md](PRIVACY.zh-CN.md) / [PRIVACY.md](PRIVACY.md)。
 - **启用本地 AI**：打开「本地 AI」模块，先检测设备环境（WebGPU/WASM 等）；在「模型中心」下载所需任务模型，并在任务测试页调试；随后在「服务配置」中添加对应的本地 AI 服务并在各场景中选用。
 - **文档与图片翻译**：打开「文件翻译」页面，上传文件并设定源语言与目标语言；分别选择识别与翻译服务后点击处理。PDF 支持逐步执行版面识别与翻译，EPUB 支持单章或全书翻译，处理完成后选择相应格式导出。
 
@@ -119,6 +107,11 @@
 - **Firefox**：[Firefox 附加组件安装](https://addons.mozilla.org/zh-CN/firefox/addon/kiss-translator/)
 - **Thunderbird**：[GitHub Releases 下载 xpi](https://github.com/fishjar/kiss-translator/releases)
 - **Safari**：暂未支持（Mac / iOS 规划中）
+
+在 [GitHub Releases](https://github.com/fishjar/kiss-translator/releases) 的 **Assets** 中，Chrome、Edge 和 Firefox 提供完整版 ZIP 和以 `-lite.zip` 结尾的 **Lite** ZIP。Lite 省去端侧模型运行时，仍可使用网络翻译、网络 OCR 和网络 ASR。本地模型需要完整版。
+
+- **Chrome / Edge**：解压对应的 Lite ZIP，在扩展管理页打开开发者模式，选择「加载已解压的扩展程序」，再选中包含 `manifest.json` 的目录。
+- **Firefox**：在 `about:debugging#/runtime/this-firefox` 中选择「临时载入附加组件」，选中 Lite ZIP。临时加载在关闭 Firefox 后失效。
 
 ### 油猴脚本
 
@@ -193,6 +186,8 @@
 
 ## 开发指引
 
+> **文档与协作导航**：[开发者指南](docs/DEVELOPER.md) | [系统架构](docs/architecture.md) | [贡献指南](CONTRIBUTING.md) | [行为准则](CODE_OF_CONDUCT.md) | [安全策略](SECURITY.md) | [更新日志](CHANGELOG.md) | [AI 协作指南](AGENTS.md) | [文档总目录](docs/README.md)
+
 ### 本地编译与调试
 
 **环境要求**：Node.js >= 20（推荐 Node 22/24），pnpm >= 9
@@ -209,6 +204,7 @@ pnpm install
 # 3. 常用开发与构建命令
 pnpm build:chrome      # 构建 Chrome/Edge 扩展（输出至 build/chrome）
 pnpm build:firefox     # 构建 Firefox 扩展（输出至 build/firefox）
+pnpm build:lite        # 构建 Chrome、Edge、Firefox 的 Lite 版并打包
 pnpm start             # 启动 Web 端本地开发调试（http://localhost:3000）
 pnpm check:pr          # 提交 PR 前代码格式化与构建自检
 pnpm build             # 全量打包构建所有平台
@@ -223,21 +219,7 @@ pnpm build             # 全量打包构建所有平台
 
 插件开发请阅读 [插件开发指南](https://github.com/fishjar/kiss-translator-plugins/blob/main/docs/plugin-development-guide.md)，并参考 [OpenAI 兼容协议插件](https://github.com/fishjar/kiss-translator-plugins/blob/main/plugins/openai-compatible-bundle/README.md) 或 [DeepSeek 插件](https://github.com/fishjar/kiss-translator-plugins/blob/main/plugins/deepseek/README.md)。
 
-### 外部触发示例
-
-网页脚本可通过触发自定义事件控制翻译器：
-
-```js
-// `toggle_translate`   切换网页翻译
-// `toggle_styles`      切换译文样式
-// `toggle_popup`       打开/关闭控制面板
-// `toggle_transbox`    打开/关闭独立翻译弹窗
-// `toggle_hover_node`  翻译鼠标悬停段落
-// `input_translate`    翻译当前输入框
-window.dispatchEvent(
-  new CustomEvent("kiss_translator", { detail: { action: "toggle_translate" } })
-);
-```
+如需通过外部网页脚本、书签脚本或鼠标手势触发翻译，请参阅 [开发者指南 - 外部事件触发接口](docs/DEVELOPER.md#7-外部事件触发接口)。
 
 ## 交流
 

@@ -12,8 +12,10 @@ import IconButton from "@mui/material/IconButton";
 import Typography from "@mui/material/Typography";
 import Alert from "@mui/material/Alert";
 import Tooltip from "@mui/material/Tooltip";
-import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
-import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import {
+  ContentCopyRoundedIcon,
+  CheckRoundedIcon,
+} from "../../components/icons";
 
 export default function ImageTranslateContent({
   items = [],
@@ -31,6 +33,7 @@ export default function ImageTranslateContent({
   actions,
   i18n = (k, d) => d || k,
 }) {
+  const hasSource = items.some((item) => (item.original || item.text)?.trim());
   const [copiedAll, setCopiedAll] = useState(false);
   const [copiedIndex, setCopiedIndex] = useState(null);
 
@@ -98,11 +101,13 @@ export default function ImageTranslateContent({
             sx={{ minHeight: 38, "& .MuiTab-root": { minWidth: 48, px: 1 } }}
           >
             <Tab
+              disabled={items.length > 0 && !hasSource}
               value="bilingual"
               label={i18n("image_tab_bilingual", "双语")}
               sx={{ minHeight: 38, py: 0.5, fontSize: "13px" }}
             />
             <Tab
+              disabled={items.length > 0 && !hasSource}
               value="source"
               label={i18n("image_tab_source", "原文")}
               sx={{ minHeight: 38, py: 0.5, fontSize: "13px" }}
@@ -296,7 +301,7 @@ export default function ImageTranslateContent({
                         mt: 0.5,
                         p: 0.8,
                         borderRadius: "6px",
-                        backgroundColor: "rgba(211, 47, 47, 0.08)",
+                        backgroundColor: "var(--kt-errc)",
                         border: "1px solid",
                         borderColor: "error.light",
                       }}
@@ -311,7 +316,7 @@ export default function ImageTranslateContent({
                         size="small"
                         variant="outlined"
                         color="error"
-                        disabled={busy}
+                        disabled={busy || !source}
                         onClick={() => onRetryItem?.(index)}
                         sx={{
                           py: 0.2,

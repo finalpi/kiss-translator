@@ -40,7 +40,6 @@ import {
   MSG_OPEN_SEPARATE_WINDOW,
   MSG_FIT_SEPARATE_WINDOW,
   MSG_UPDATE_SEPARATE_WINDOW_BOUNDS,
-  SEPARATE_WINDOW_CONTENT_WIDTH,
   STOKEY_SEPARATE_WINDOW,
   PORT_STREAM_FETCH,
   MSG_UPDATE_ICON,
@@ -49,7 +48,11 @@ import {
   MSG_VALIDATE_DOCUMENT,
   MSG_GET_PAGE_TRANSLATION_STATE,
   CMD_IMAGE_SCREENSHOT,
+  CMD_TRANSLATE_IMAGE,
+  CMD_AREA_SELECT_TRANSLATE,
   MSG_IMAGE_SCREENSHOT,
+  MSG_TRANSLATE_IMAGE,
+  MSG_AREA_SELECT_TRANSLATE,
   MSG_CAPTURE_VISIBLE_TAB,
   MSG_SCREENSHOT_SUPPORT,
   MSG_IMAGE_TRANSLATE_EXECUTE,
@@ -62,12 +65,12 @@ import {
   tryInitDefaultData,
   runDataMigration,
 } from "./libs/storage";
-import { trySyncSettingAndRules } from "./libs/sync";
+import { trySyncSelectedData } from "./libs/sync";
 import { fetchHandle, fetchStreamNative } from "./libs/fetch";
 import { handleFetchPort } from "./libs/requestPort";
 import { PORT_FETCH } from "./config/msg";
 import { tryClearCaches, getHttpCache, putHttpCache } from "./libs/cache";
-import { sendTabMsg } from "./libs/msg";
+import { sendTabMsg, sendTopFrameMsg } from "./libs/msg";
 import { trySyncAllSubRules } from "./libs/subRules";
 import { saveRule } from "./libs/rules";
 import { getCurTabId } from "./libs/msg";
@@ -86,11 +89,15 @@ import { installStorageCoordinator } from "./libs/storageCoordination";
 import { isCurrentPopupDocument } from "./libs/popupDocument";
 import { getPageTranslationState } from "./libs/pageTranslationState";
 import {
-  localAiRequest,
-  cancelLocalAiRequest,
-  localAiSettings,
-  localAiHost,
-} from "./libs/localAiBackground";
+  fittedSeparateWindowBounds,
+  initialSeparateWindowBounds,
+  roundWindowBounds,
+} from "./libs/separateWindowBounds";
+import { ORIGIN_RULE_START_ID } from "./providers/originRules";
+import {
+  installPluginOriginRules,
+  refreshPluginOriginRules,
+} from "./providers/originRulesBackground";
 import { installProviderRelay } from "./providers/background";
 import { installFileTranslationBackend } from "./fileTranslation/backend";
 import { restoreFileTranslationBridges } from "./fileTranslation/bridgeRecovery";
@@ -194,10 +201,7 @@ async function updateIcon(isActive, tabId) {
 
 // declarativeNetRequest 动态规则的起始 ID 段，避免 ID 冲突
 const CSP_RULE_START_ID = 1;
-const ORI_RULE_START_ID = 10000;
-// 获取扩展自身的请求发起方域名。
-// Chrome 使用扩展 ID，Firefox 使用 moz-extension UUID。
-const EXTENSION_INITIATOR_DOMAIN = new URL(browser.runtime.getURL("")).hostname;
+const ORI_RULE_START_ID = ORIGIN_RULE_START_ID;
 
 // 需要从 HTTP 响应头中移除的 CSP (Content-Security-Policy) 键名，用以允许加载第三方翻译接口脚本/发送翻译请求
 const CSP_REMOVE_HEADERS = [
@@ -215,43 +219,9 @@ let separateWindowFitSize = null;
 let separateWindowBoundsRevision = 0;
 let separateWindowBoundsRead = 0;
 
-// Start near the expected content size to reduce visible resizing during rendering.
-// MSG_FIT_SEPARATE_WINDOW adjusts the initial height after layout.
-// Subsequent resizing uses the full window without a fixed content width cap.
-const SEPARATE_WINDOW_CHROME_ALLOWANCE = 24;
-const DEFAULT_SEPARATE_WINDOW_BOUNDS = {
-  left: 100,
-  top: 100,
-  width: SEPARATE_WINDOW_CONTENT_WIDTH + SEPARATE_WINDOW_CHROME_ALLOWANCE,
-  height: 720,
-};
-
-/**
- * Center a new window over the last focused browser window.
- *
- * Fixed coordinates can place it on the wrong monitor. The background service
- * worker has no screen object, so use the focused window's bounds instead.
- *
- * @param {{width: number, height: number}} bounds Desired window size.
- * @returns {Promise<{left: number, top: number}|null>} Centered coordinates, if available.
- */
-async function centerOnFocusedWindow({ width, height }) {
+async function getLastFocusedWindow() {
   try {
-    const focused = await browser.windows.getLastFocused();
-    if (
-      !focused ||
-      typeof focused.left !== "number" ||
-      typeof focused.top !== "number" ||
-      typeof focused.width !== "number" ||
-      typeof focused.height !== "number"
-    ) {
-      return null;
-    }
-
-    return {
-      left: Math.round(focused.left + (focused.width - width) / 2),
-      top: Math.round(focused.top + (focused.height - height) / 2),
-    };
+    return await browser.windows.getLastFocused();
   } catch (err) {
     logger.child("background").debug("center separate window", err);
     return null;
@@ -272,18 +242,16 @@ async function centerOnFocusedWindow({ width, height }) {
 async function fitSeparateWindow(args) {
   if (!separateWindowFitPending || separateWindowId === null) return;
 
-  const { width, height, availWidth, availHeight, availLeft, availTop } =
-    args || {};
-  if (!Number.isFinite(width) || !Number.isFinite(height)) return;
+  // Keep the validated measurements together across the asynchronous window read.
+  const measurement = { ...args };
+  if (
+    !Number.isFinite(measurement.width) ||
+    !Number.isFinite(measurement.height)
+  )
+    return;
   const windowId = separateWindowId;
   const initialSize = separateWindowFitSize;
   separateWindowFitPending = false;
-
-  // Leave room around the screen edges and taskbar.
-  const maxWidth = Number.isFinite(availWidth) ? availWidth - 40 : Infinity;
-  const maxHeight = Number.isFinite(availHeight) ? availHeight - 80 : Infinity;
-  const nextWidth = Math.round(Math.max(360, Math.min(width, maxWidth)));
-  const nextHeight = Math.round(Math.max(320, Math.min(height, maxHeight)));
 
   try {
     const win = await browser.windows.get(windowId);
@@ -299,28 +267,7 @@ async function fitSeparateWindow(args) {
       return;
     }
 
-    const nextBounds = {
-      width: nextWidth,
-      height: nextHeight,
-    };
-    // Widening a new window can move its right or bottom edge off-screen.
-    // Use the measured screen origin to support monitors with negative offsets.
-    if (Number.isFinite(availLeft) && Number.isFinite(availWidth)) {
-      nextBounds.left = Math.round(
-        Math.max(
-          availLeft + 20,
-          Math.min(win.left, availLeft + availWidth - nextWidth - 20)
-        )
-      );
-    }
-    if (Number.isFinite(availTop) && Number.isFinite(availHeight)) {
-      nextBounds.top = Math.round(
-        Math.max(
-          availTop + 40,
-          Math.min(win.top, availTop + availHeight - nextHeight - 40)
-        )
-      );
-    }
+    const nextBounds = fittedSeparateWindowBounds(win, measurement);
     // Bounds events from our own update must not count as a user resize.
     separateWindowFitSize = null;
     const boundsRevision = separateWindowBoundsRevision;
@@ -330,9 +277,10 @@ async function fitSeparateWindow(args) {
     } else if (windowId === separateWindowId) {
       await updateCacheFromActual(windowId);
     }
-    logger
-      .child("background")
-      .debug("Separate window fitted to content", { nextWidth, nextHeight });
+    logger.child("background").debug("Separate window fitted to content", {
+      nextWidth: nextBounds.width,
+      nextHeight: nextBounds.height,
+    });
   } catch (err) {
     logger.child("background").info("fit separate window", err);
   }
@@ -360,12 +308,7 @@ function cacheSeparateWindowBounds(win) {
     separateWindowFitPending = false;
     separateWindowFitSize = null;
   }
-  lastKnownBounds = {
-    left: Math.round(win.left),
-    top: Math.round(win.top),
-    width: Math.round(win.width),
-    height: Math.round(win.height),
-  };
+  lastKnownBounds = roundWindowBounds(win);
   separateWindowBoundsRevision += 1;
 }
 
@@ -403,25 +346,12 @@ async function openSeparateWindowWithSavedBounds() {
 
     const stored = await browser.storage.local.get(STOKEY_SEPARATE_WINDOW);
     const saved = stored && stored[STOKEY_SEPARATE_WINDOW];
-    const bounds = Object.assign(
-      {},
-      DEFAULT_SEPARATE_WINDOW_BOUNDS,
-      saved || {}
-    );
-
-    // Center and fit only on the first opening, preserving saved user bounds.
-    if (!saved) {
-      const centered = await centerOnFocusedWindow(bounds);
-      if (centered) Object.assign(bounds, centered);
-    }
+    const focused = saved ? null : await getLastFocusedWindow();
 
     const win = await browser.windows.create({
       url: "popup.html#tranbox",
       type: "popup", // 以弹出窗口（无地址栏、无工具栏）形式创建
-      left: Math.round(bounds.left),
-      top: Math.round(bounds.top),
-      width: Math.round(bounds.width),
-      height: Math.round(bounds.height),
+      ...initialSeparateWindowBounds(saved, focused),
       focused: true,
     });
 
@@ -512,9 +442,14 @@ async function addContextMenus(contextMenuType = 1) {
     logger.child("background").info("remove contextMenus", err);
   }
 
+  const imageMenu = {
+    id: CMD_TRANSLATE_IMAGE,
+    title: browser.i18n.getMessage("translate_image"),
+    contexts: ["image"],
+  };
   switch (contextMenuType) {
     case 1:
-      // 简易模式：仅提供“双语对照翻译”与“翻译所选文本”，不添加截图翻译以避免 Chrome 自动折叠为二级菜单
+      // 简易模式按右键目标提供单项命令，避免截图翻译与其他命令同时可见而自动折叠。
       browser.contextMenus.create({
         id: CMD_TOGGLE_TRANSLATE,
         title: browser.i18n.getMessage("toggle_translate"),
@@ -525,45 +460,80 @@ async function addContextMenus(contextMenuType = 1) {
         title: browser.i18n.getMessage("translate_selection"),
         contexts: ["selection"],
       });
+      browser.contextMenus.create(imageMenu);
       break;
-    case 2:
-      // 完整模式：额外提供“仅显示翻译”、样式切换、打开独立翻译面板以及进入选项设置页
+    case 2: {
+      const parentId = "translation_menu";
+      const pageContexts = ["page", "selection"];
+      const webpageContexts = [
+        ...pageContexts,
+        "frame",
+        "link",
+        "editable",
+        "image",
+        "video",
+        "audio",
+      ];
+      // 截图可从任意网页目标发起。即使它是唯一可见项，也保留显式父菜单。
+      browser.contextMenus.create({
+        id: parentId,
+        title: browser.i18n.getMessage("app_name"),
+        contexts: webpageContexts,
+      });
       browser.contextMenus.create({
         id: CMD_TOGGLE_TRANSLATE,
+        parentId,
         title: browser.i18n.getMessage("toggle_translate"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_TOGGLE_TRANSLATE_ONLY,
+        parentId,
         title: browser.i18n.getMessage("toggle_translate_only"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_TOGGLE_STYLE,
+        parentId,
         title: browser.i18n.getMessage("toggle_style"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_OPEN_TRANBOX,
+        parentId,
         title: browser.i18n.getMessage("open_tranbox"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
+      browser.contextMenus.create({ ...imageMenu, parentId });
       browser.contextMenus.create({
         id: CMD_IMAGE_SCREENSHOT,
-        title: browser.i18n.getMessage("image_screenshot") || "截图翻译",
-        contexts: ["page", "selection", "image"],
+        parentId,
+        title:
+          browser.i18n.getMessage("image_screenshot_command") || "截图翻译",
+        contexts: webpageContexts,
+      });
+      browser.contextMenus.create({
+        id: CMD_AREA_SELECT_TRANSLATE,
+        parentId,
+        title:
+          browser.i18n.getMessage("area_select_translate_command") ||
+          "框选区域翻译",
+        contexts: webpageContexts,
       });
       browser.contextMenus.create({
         id: "options_separator",
+        parentId,
         type: "separator",
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_OPEN_OPTIONS,
+        parentId,
         title: browser.i18n.getMessage("open_options"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       break;
+    }
     default:
   }
 }
@@ -577,6 +547,11 @@ async function addContextMenus(contextMenuType = 1) {
  * @param {Array<string>|string} params.orilist 需伪装 Origin 请求头的请求过滤列表
  */
 async function updateCspRules({ csplist, orilist }) {
+  if (orilist !== undefined)
+    await refreshPluginOriginRules().catch((error) =>
+      logger.child("background").warn("Origin rules", error)
+    );
+  if (csplist === undefined) return;
   try {
     // 1. 获取当前所有已注册的动态 DNR 规则
     const oldRules = await browser.declarativeNetRequest.getDynamicRules();
@@ -620,39 +595,6 @@ async function updateCspRules({ csplist, orilist }) {
       rulesToAdd.push(...newCspRules);
     }
 
-    // 3. 构造并处理 Origin 请求头重写伪装规则
-    if (orilist !== undefined) {
-      let processedOriList = orilist;
-      if (typeof processedOriList === "string") {
-        processedOriList = processedOriList
-          .split(/\n|,/)
-          .map((url) => url.trim())
-          .filter(Boolean);
-      }
-
-      // 获取所有属于 Origin 修改段的旧规则 ID，准备清理
-      const oldOriRuleIds = oldRules
-        .filter((rule) => rule.id >= ORI_RULE_START_ID)
-        .map((rule) => rule.id);
-      idsToRemove.push(...oldOriRuleIds);
-
-      // 将发往特定翻译源的 xmlhttprequest 请求的 Origin 修改为目标源域名，伪装成同源请求
-      const newOriRules = processedOriList.map((url, index) => ({
-        id: ORI_RULE_START_ID + index,
-        action: {
-          type: "modifyHeaders",
-          requestHeaders: [{ header: "Origin", operation: "set", value: url }],
-        },
-        condition: {
-          urlFilter: url,
-          resourceTypes: ["xmlhttprequest"],
-          // 仅匹配由 Kiss Translator 扩展自身发起的请求。
-          initiatorDomains: [EXTENSION_INITIATOR_DOMAIN],
-        },
-      }));
-      rulesToAdd.push(...newOriRules);
-    }
-
     // REVIEW: 批量更新 DNR 规则。在部分不支持 MV3 动态规则的旧浏览器（如旧版 Firefox）中可能会抛错，
     // 在 catch 中已做了捕获处理，能够保障基础功能的正常工作，但无法去除 CSP 限制。
     if (idsToRemove.length > 0 || rulesToAdd.length > 0) {
@@ -687,7 +629,7 @@ async function getUiLanguage() {
       return "zh_TW";
     } else if (lang.startsWith("zh")) {
       return "zh";
-    } else if (["ja", "ko", "ru"].includes(lang.substring(0, 2))) {
+    } else if (["ja", "ko", "ru", "ar"].includes(lang.substring(0, 2))) {
       return lang.substring(0, 2);
     } else {
       return "en";
@@ -751,7 +693,7 @@ browser.runtime.onStartup.addListener(async () => {
   addContextMenus(contextMenuType);
 
   updateCspRules({ csplist, orilist });
-  trySyncSettingAndRules();
+  trySyncSelectedData();
   trySyncAllSubRules({ subrulesList });
 });
 
@@ -810,10 +752,23 @@ const messageHandlers = {
     };
     return chromeSummarize({ ...args, onProgress });
   },
-  [MSG_LOCAL_AI_RPC]: (request) => localAiRequest(request),
-  [MSG_LOCAL_AI_CANCEL]: ({ id }) => cancelLocalAiRequest(id),
-  [MSG_LOCAL_AI_SETTINGS]: (args) => localAiSettings(args),
-  [MSG_LOCAL_AI_HOST]: (args) => localAiHost(args),
+  ...(process.env.REACT_APP_LITE === "true"
+    ? {}
+    : (() => {
+        const {
+          localAiRequestFromMessage,
+          cancelLocalAiRequest,
+          localAiSettings,
+          localAiHost,
+        } = require("./libs/localAiBackground");
+        return {
+          [MSG_LOCAL_AI_RPC]: (request) => localAiRequestFromMessage(request),
+          [MSG_LOCAL_AI_CANCEL]: ({ id, reason }) =>
+            cancelLocalAiRequest(id, reason),
+          [MSG_LOCAL_AI_SETTINGS]: (args) => localAiSettings(args),
+          [MSG_LOCAL_AI_HOST]: (args) => localAiHost(args),
+        };
+      })()),
   [MSG_SET_LOGLEVEL]: (args) => logger.setLevel(args), // 修改运行时的日志记录等级
   [MSG_CLEAR_CACHES]: () => tryClearCaches(), // 清空翻译缓存
   [MSG_OPEN_SEPARATE_WINDOW]: () => openSeparateWindowWithSavedBounds(), // 打开独立翻译小窗口
@@ -945,6 +900,9 @@ browser.commands?.onCommand?.addListener?.((command) => {
     case CMD_IMAGE_SCREENSHOT:
       sendTabMsg(MSG_IMAGE_SCREENSHOT);
       break;
+    case CMD_AREA_SELECT_TRANSLATE:
+      sendTopFrameMsg(MSG_AREA_SELECT_TRANSLATE);
+      break;
     case CMD_OPEN_SEPARATE_WINDOW:
       if (messageHandlers[MSG_OPEN_SEPARATE_WINDOW]) {
         messageHandlers[MSG_OPEN_SEPARATE_WINDOW]();
@@ -959,7 +917,7 @@ browser.commands?.onCommand?.addListener?.((command) => {
  * 触发时，通过 Chrome 消息管道将对应指令转发给用户所点击页面的前台 Content Script。
  */
 browser?.contextMenus?.onClicked?.addListener?.(
-  ({ menuItemId, selectionText }) => {
+  ({ menuItemId, selectionText, frameId = 0, srcUrl }, tab) => {
     switch (menuItemId) {
       case CMD_TOGGLE_TRANSLATE:
         sendTabMsg(MSG_TRANS_TOGGLE);
@@ -980,7 +938,16 @@ browser?.contextMenus?.onClicked?.addListener?.(
         openOptionsPage();
         break;
       case CMD_IMAGE_SCREENSHOT:
-        sendTabMsg(MSG_IMAGE_SCREENSHOT);
+        if (tab?.id != null) sendTopFrameMsg(MSG_IMAGE_SCREENSHOT, {}, tab.id);
+        break;
+      case CMD_AREA_SELECT_TRANSLATE:
+        if (tab?.id != null)
+          sendTopFrameMsg(MSG_AREA_SELECT_TRANSLATE, {}, tab.id);
+        break;
+      case CMD_TRANSLATE_IMAGE:
+        if (tab?.id != null && srcUrl) {
+          sendTabMsg(MSG_TRANSLATE_IMAGE, { srcUrl }, { frameId }, tab.id);
+        }
         break;
       default:
     }
@@ -1018,11 +985,13 @@ async function handleStreamFetch(port, args) {
       port.postMessage({ type: "done" });
     }
   } catch (error) {
-    // 过滤用户主动取消导致的 AbortError，保留真正的上游请求错误。
-    if (error.name !== "AbortError") {
-      if (!disconnected) {
-        port.postMessage({ type: "error", error: error.message });
-      }
+    // 仅在 Port 仍连接时转发错误并保留 error.name（如内部 httpTimeout 触发的 AbortError），避免前台队列永久挂起。
+    if (!disconnected) {
+      port.postMessage({
+        type: "error",
+        error: error.message,
+        name: error.name,
+      });
     }
   } finally {
     port.onDisconnect.removeListener?.(handleDisconnect);
@@ -1033,6 +1002,7 @@ async function handleStreamFetch(port, args) {
  * 监听 runtime.onConnect 连接事件。
  * 筛选流式专属端口名 PORT_STREAM_FETCH，监听 start 开始指令并启动 handleStreamFetch 异步流处理程序。
  */
+installPluginOriginRules();
 installProviderRelay();
 browser.runtime.onConnect.addListener((port) => {
   if (port.name === PORT_FETCH) handleFetchPort(port, fetchHandle);

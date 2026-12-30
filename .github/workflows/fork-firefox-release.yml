@@ -1,0 +1,109 @@
+name: Fork Firefox AMO Sign & Update Feed
+
+on:
+  workflow_run:
+    workflows: ["publish release version"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to sign and publish (e.g. v2.2.10)
+        required: true
+      recover_only:
+        description: Retrieve already-approved AMO signature instead of submitting
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  actions: read
+
+concurrency:
+  group: fork-firefox-release
+  cancel-in-progress: false
+
+jobs:
+  sign-and-publish-firefox:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag || github.event.workflow_run.head_branch }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.14.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Apply fork Firefox manifest overlay
+        run: python3 src/scripts/apply-firefox-fork-manifest.py
+
+      - name: Install dependencies and build Firefox package
+        run: |
+          pnpm install --frozen-lockfile
+          python3 -B src/scripts/test_firefox_update.py
+          pnpm sync-version
+          pnpm build:firefox
+          pnpm build:web
+          python3 src/scripts/package-firefox-amo.py
+
+      - name: Sign unlisted Firefox extension on AMO
+        if: ${{ inputs.recover_only != true }}
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          test -n "$WEB_EXT_API_KEY" || { echo 'Missing AMO_JWT_ISSUER'; exit 1; }
+          test -n "$WEB_EXT_API_SECRET" || { echo 'Missing AMO_JWT_SECRET'; exit 1; }
+          version=$(node -p 'require("./package.json").version')
+          pnpm dlx web-ext@10.7.0 sign --no-config-discovery --channel=unlisted \
+            --source-dir=build/firefox --artifacts-dir=build/signed \
+            --upload-source-code="build/amo/kiss-translator-${version}-source.zip" \
+            --approval-timeout=3600000
+
+      - name: Retrieve already-approved AMO version
+        if: ${{ inputs.recover_only == true }}
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: python3 src/scripts/fetch-amo-signed.py
+
+      - name: Validate signed payload and generate update feed
+        run: python3 src/scripts/firefox-update.py prepare
+
+      - name: Upload signed XPI to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "Release $RELEASE_TAG" --notes "Release $RELEASE_TAG"
+          fi
+          gh release upload "$RELEASE_TAG" build/firefox-release/*.xpi --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Prepare GitHub Pages update feed
+        run: |
+          cp build/firefox-release/firefox-updates.json build/web/firefox-updates.json
+          if git ls-remote --exit-code --heads origin gh-pages > /dev/null; then
+            git fetch origin gh-pages
+            if git cat-file -e FETCH_HEAD:firefox-updates.json 2>/dev/null; then
+              git show FETCH_HEAD:firefox-updates.json > "$RUNNER_TEMP/previous-firefox-updates.json"
+              python3 src/scripts/firefox-update.py check-feed build/web/firefox-updates.json "$RUNNER_TEMP/previous-firefox-updates.json"
+            fi
+          fi
+
+      - name: Deploy Firefox update feed to GitHub Pages
+        uses: JamesIves/github-pages-deploy-action@v4
+        with:
+          folder: build/web

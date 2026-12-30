@@ -1,13 +1,15 @@
 import { supportsTouch } from "../../libs/touchCapability";
 import TouchTranslateControl from "../../components/TouchTranslateControl";
-import PaletteRoundedIcon from "@mui/icons-material/PaletteRounded";
-import SelectAllRoundedIcon from "@mui/icons-material/SelectAllRounded";
-import SettingsRoundedIcon from "@mui/icons-material/SettingsRounded";
-import TranslateRoundedIcon from "@mui/icons-material/TranslateRounded";
-import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
-import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
-import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
-import CropRoundedIcon from "@mui/icons-material/CropRounded";
+import {
+  PaletteRoundedIcon,
+  SelectAllRoundedIcon,
+  SettingsRoundedIcon,
+  TranslateRoundedIcon,
+  TuneRoundedIcon,
+  VisibilityRoundedIcon,
+  VisibilityOffRoundedIcon,
+  CropRoundedIcon,
+} from "../../components/icons";
 import Button from "@mui/material/Button";
 import Dialog from "@mui/material/Dialog";
 import DialogActions from "@mui/material/DialogActions";
@@ -25,6 +27,7 @@ import {
   useMemo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useSyncExternalStore,
 } from "react";
@@ -40,12 +43,14 @@ import {
   MSG_TRANS_TOGGLE_STYLE,
   MSG_TRANSBOX_TOGGLE,
   MSG_IMAGE_SCREENSHOT,
+  MSG_AREA_SELECT_TRANSLATE,
 } from "../../config";
 import { useI18n } from "../../hooks/I18n";
 import { useFab } from "../../hooks/Fab";
 import { isExt } from "../../libs/client";
 import { sendBgMsg } from "../../libs/msg";
 import { createMenuKeyDownHandler } from "../../libs/menuFocus";
+import { scriptFocus } from "../../hooks/focusModality";
 import { isFabHiddenOnPage } from "../../libs/fabVisibility";
 import useWindowSize from "../../hooks/WindowSize";
 import { useFullscreenDetect } from "../../hooks/useFullscreenDetect";
@@ -128,11 +133,20 @@ export function ContentFabContent({
   const windowSize = useWindowSize();
   const [moved, setMoved] = useState(false); // Track whether a drag occurred.
   const [showFab, setShowFab] = useState(true);
-  const [touchOpen, setTouchOpen] = useState(false);
   const [open, setOpen] = useState(false); // Action menu visibility.
   const [savingVisibility, setSavingVisibility] = useState(false);
   const [notice, setNotice] = useState("");
+  // 影子容器判据：FAB 锚点挂在 shadow root 内时 MUI focus trap 会把宿主当
+  // activeElement 抢焦，需禁 enforceFocus；document 容器保持默认。
+  const [isShadowMenu, setIsShadowMenu] = useState(false);
   const anchorRef = useRef(null);
+  // 稳定 ref 回调：卸载回调（node 为 null）只清锚点（Popper/Dialog 定位依赖），
+  // 不触发 isShadowMenu 状态更新；仅真实挂载时按节点的 shadow root 判定。
+  const handleFabRef = useCallback((node) => {
+    anchorRef.current = node;
+    if (!node) return;
+    setIsShadowMenu(Boolean(node.getRootNode?.()?.host));
+  }, []);
   const menuRef = useRef(null);
   const popperRef = useRef(null);
   const handleMenuNavigation = useMemo(
@@ -152,18 +166,25 @@ export function ContentFabContent({
 
   const closeMenu = useCallback((restoreFocus = false) => {
     setOpen(false);
-    if (restoreFocus) {
-      anchorRef.current?.focus({ preventScroll: true });
-    } else {
-      const focused = anchorRef.current?.getRootNode().activeElement;
-      if (focused === anchorRef.current || menuRef.current?.contains(focused))
-        focused?.blur();
-    }
+    if (restoreFocus) scriptFocus(anchorRef.current);
   }, []);
 
   useEffect(() => {
     if (!opensMenu) closeMenu();
   }, [closeMenu, opensMenu]);
+
+  // 焦点照旧进入首项（方向键可用），但环只在键盘模态出现：MenuList 的
+  // autoFocusItem 会在鼠标打开时也画环，故关掉它并在此按模态聚焦。
+  // 执行口径为同步 effect（与 MenuList autoFocusItem 的 useEnhancedEffect
+  // 同时机层级），不用 requestAnimationFrame：焦点归属不得晚于本次提交。
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    const items = menuRef.current?.querySelectorAll(
+      '.MuiMenuItem-root:not(.Mui-disabled), [role="menuitem"]:not([aria-disabled="true"]), [role="menuitemcheckbox"]:not([aria-disabled="true"])'
+    );
+    scriptFocus(items?.[0] ?? null);
+    return undefined;
+  }, [open]);
 
   useEffect(() => {
     if (!opensMenu || !open) return;
@@ -224,16 +245,14 @@ export function ContentFabContent({
   // Close the menu before its transformed anchor moves away from it.
   const handleMove = useCallback(() => {
     setMoved(true);
-    closeMenu();
+    closeMenu(true);
   }, [closeMenu]);
 
   // Run an action and close the menu.
   const runAction = useCallback(
-    (action, event) => {
+    (action) => {
       processActions({ action });
-      // Keyboard activation returns to the trigger; pointer activation must
-      // not pin the half-hidden button open after the pointer has left.
-      closeMenu(event?.detail === 0);
+      closeMenu(true);
     },
     [closeMenu, processActions]
   );
@@ -280,25 +299,22 @@ export function ContentFabContent({
   };
 
   // Ignore clicks after dragging to prevent accidental activation.
-  const handleClick = useCallback(
-    (event) => {
-      if (moved) {
-        return;
-      }
-      if (opensPopup) {
-        // Preserve the trigger until PopupManager records its focus return target.
-        setOpen(false);
-        processActions({ action: MSG_POPUP_TOGGLE });
-        return;
-      }
-      if (!opensMenu) {
-        runAction(MSG_TRANS_TOGGLE, event);
-        return;
-      }
-      setOpen((current) => !current);
-    },
-    [moved, opensMenu, opensPopup, processActions, runAction]
-  );
+  const handleClick = useCallback(() => {
+    if (moved) {
+      return;
+    }
+    if (opensPopup) {
+      // Let the panel manage focus when it opens and closes.
+      closeMenu();
+      processActions({ action: MSG_POPUP_TOGGLE });
+      return;
+    }
+    if (!opensMenu) {
+      runAction(MSG_TRANS_TOGGLE);
+      return;
+    }
+    setOpen((current) => !current);
+  }, [closeMenu, moved, opensMenu, opensPopup, processActions, runAction]);
 
   // Close the menu and return focus to the FAB before menu items unmount.
   const handleMenuKeyDown = useCallback(
@@ -328,39 +344,38 @@ export function ContentFabContent({
     {
       label: i18n("popup_translate_page"),
       icon: TranslateRoundedIcon,
-      action: (event) => runAction(MSG_TRANS_TOGGLE, event),
+      action: () => runAction(MSG_TRANS_TOGGLE),
     },
     {
-      label: i18n("text_style_alt"),
+      label: i18n("fab_toggle_style"),
       icon: PaletteRoundedIcon,
-      action: (event) => runAction(MSG_TRANS_TOGGLE_STYLE, event),
+      action: () => runAction(MSG_TRANS_TOGGLE_STYLE),
     },
     {
-      label: i18n("selection_translate"),
+      label: i18n("fab_open_translation"),
       icon: SelectAllRoundedIcon,
-      action: (event) => runAction(MSG_OPEN_TRANBOX, event),
+      action: () => runAction(MSG_OPEN_TRANBOX),
       disabled: !selectionEnabled,
     },
     {
       label: i18n("image_screenshot_translate", "截图翻译"),
       icon: CropRoundedIcon,
-      action: (event) => runAction(MSG_IMAGE_SCREENSHOT, event),
+      action: () => runAction(MSG_IMAGE_SCREENSHOT),
+    },
+    {
+      label: i18n("area_select_translate", "框选区域翻译"),
+      icon: SelectAllRoundedIcon,
+      action: () => runAction(MSG_AREA_SELECT_TRANSLATE),
     },
     {
       label: i18n("open_menu"),
       icon: TuneRoundedIcon,
-      action: (event) => runAction(MSG_POPUP_TOGGLE, event),
+      action: () => runAction(MSG_POPUP_TOGGLE),
     },
     {
       label: i18n("open_setting"),
       icon: SettingsRoundedIcon,
       action: openSettings,
-    },
-    {
-      label: i18n("touch_paragraph"),
-      icon: TranslateRoundedIcon,
-      action: () => setTouchOpen((value) => !value),
-      hidden: !supportsTouch(),
     },
   ].filter((item) => !item.hidden);
 
@@ -381,11 +396,13 @@ export function ContentFabContent({
       handler={
         <FloatingButton
           id="kt-content-fab-button"
-          ref={anchorRef}
+          ref={handleFabRef}
           size={fabSize}
           opensMenu={opensMenu}
           open={open}
           aria-expanded={opensMenu ? open : undefined}
+          type="button"
+          className={open ? "kt-content-fab--x" : ""}
           aria-haspopup={opensMenu ? "menu" : opensPopup ? "dialog" : undefined}
           aria-controls={opensMenu && open ? "kt-content-fab-menu" : undefined}
           aria-label={i18n(opensPopup ? "fab_click_popup" : "translate")}
@@ -408,7 +425,6 @@ export function ContentFabContent({
           <MenuList
             id="kt-content-fab-menu"
             aria-labelledby="kt-content-fab-button"
-            autoFocusItem
             onKeyDownCapture={handleMenuNavigation}
             onKeyDown={handleMenuKeyDown}
           >
@@ -425,27 +441,31 @@ export function ContentFabContent({
                 <ListItemText>{label}</ListItemText>
               </MenuItem>
             ))}
-            <MenuItem
-              className="kt-content-fab-menu__item"
-              role="menuitemcheckbox"
-              aria-checked={!hideOnPage}
-              disabled={savingVisibility}
-              onClick={toggleVisibility}
-            >
-              <ListItemIcon>
-                {hideOnPage ? (
-                  <VisibilityRoundedIcon />
-                ) : (
-                  <VisibilityOffRoundedIcon />
-                )}
-              </ListItemIcon>
-              <ListItemText>
-                {i18n(hideOnPage ? "fab_always_show" : "fab_turn_off")}
-              </ListItemText>
-            </MenuItem>
+            {!supportsTouch() && (
+              <MenuItem
+                className="kt-content-fab-menu__item"
+                role="menuitemcheckbox"
+                aria-checked={!hideOnPage}
+                disabled={savingVisibility}
+                onClick={toggleVisibility}
+              >
+                <ListItemIcon>
+                  {hideOnPage ? (
+                    <VisibilityRoundedIcon />
+                  ) : (
+                    <VisibilityOffRoundedIcon />
+                  )}
+                </ListItemIcon>
+                <ListItemText>
+                  {i18n(hideOnPage ? "fab_always_show" : "fab_turn_off")}
+                </ListItemText>
+              </MenuItem>
+            )}
           </MenuList>
-          {touchOpen && (
-            <TouchTranslateControl processActions={processActions} />
+          {supportsTouch() && (
+            <div style={{ padding: "4px" }}>
+              <TouchTranslateControl processActions={processActions} compact />
+            </div>
           )}
         </Paper>
       </Popper>
@@ -453,7 +473,7 @@ export function ContentFabContent({
         open={Boolean(notice)}
         // Retain shadow-root styles without inheriting the draggable transform.
         container={() => anchorRef.current?.closest(".kt-m3-root")}
-        disableEnforceFocus
+        disableEnforceFocus={isShadowMenu}
         disableRestoreFocus
         disableScrollLock
         onClose={closeNotice}

@@ -32,6 +32,9 @@ console.log("process.env.REACT_APP_CLIENT", process.env.REACT_APP_CLIENT);
 // 方案 A：浏览器扩展的 Webpack 覆盖配置 (Popup, Options, Background, Content Scripts)
 const extWebpack = (config, env) => {
   const isEnvProduction = env === "production";
+  const liteChromium =
+    process.env.REACT_APP_CLIENT === "chrome" &&
+    process.env.REACT_APP_LITE === "true";
   // 生产环境下 HTML 及 JS/CSS 压缩选项
   const minify = isEnvProduction && {
     removeComments: true,
@@ -64,6 +67,9 @@ const extWebpack = (config, env) => {
       : {}),
     "injector-shadowroot": paths.appSrc + "/injector-shadowroot.js", // ShadowRoot 拦截注入脚本
     "file-bridge": paths.appSrc + "/fileBridge.js",
+    ...(liteChromium
+      ? { "provider-host": paths.appSrc + "/providerHost.js" }
+      : {}),
   };
 
   configureHtmlDecoder(config, webpack);
@@ -107,6 +113,17 @@ const extWebpack = (config, env) => {
 
   // 4. 重新注入为扩展程序定制的配置
   config.plugins.push(
+    ...(liteChromium
+      ? [
+          new HtmlWebpackPlugin({
+            chunks: ["provider-host"],
+            filename: "provider-host.html",
+            templateContent:
+              '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>KISS Translator Lite</title></head><body></body></html>',
+            minify,
+          }),
+        ]
+      : []),
     // 为设置页定制生成对应的 HTML
     new HtmlWebpackPlugin({
       inject: true,
@@ -141,15 +158,20 @@ const extWebpack = (config, env) => {
       compiler.hooks.done.tap("BundleModuleReport", (stats) => {
         const destination = path.resolve(__dirname, "tmp/build-analysis");
         fs.mkdirSync(destination, { recursive: true });
+        // Edge development builds use the Chrome client but must not replace its stats.
+        const target =
+          process.env.REACT_APP_FILE_BRIDGE_DEV === "true"
+            ? "edge-dev"
+            : `${process.env.REACT_APP_CLIENT}${process.env.REACT_APP_LITE === "true" ? "-lite" : ""}`;
         fs.writeFileSync(
-          path.join(
-            destination,
-            `${process.env.REACT_APP_CLIENT}-webpack.json`
-          ),
-          JSON.stringify(
-            stats.toJson({
+          path.join(destination, `${target}-webpack.json`),
+          JSON.stringify({
+            target,
+            mode: env,
+            ...stats.toJson({
               all: false,
               assets: true,
+              entrypoints: true,
               chunks: true,
               chunkModules: true,
               modules: true,
@@ -162,8 +184,8 @@ const extWebpack = (config, env) => {
               modulesSpace: Infinity,
               chunkModulesSpace: Infinity,
               nestedModulesSpace: Infinity,
-            })
-          )
+            }),
+          })
         );
       });
     },
@@ -204,10 +226,6 @@ const userscriptWebpack = (config, env) => {
   config.resolve.alias = {
     ...config.resolve.alias,
     webdav$: path.resolve(__dirname, "src/libs/stubs/webdav-stub.js"),
-    [path.resolve(__dirname, "src/libs/interpreter.js")]: path.resolve(
-      __dirname,
-      "src/libs/stubs/interpreter-gm.js"
-    ),
     "webextension-polyfill$": path.resolve(
       __dirname,
       "src/libs/stubs/empty-object.js"
@@ -267,6 +285,7 @@ const userscriptWebpack = (config, env) => {
 // @connect       kiss-translator.rayjar.com
 // @connect       ghproxy.com
 // @connect       dav.jianguoyun.com
+// @connect       kurio.infini-cloud.net
 // @connect       fanyi.baidu.com
 // @connect       transmart.qq.com
 // @connect       niutrans.com
@@ -293,11 +312,15 @@ const userscriptWebpack = (config, env) => {
 // @connect       api.cloudflare.com
 // @connect       openrouter.ai
 // @connect       api.orcarouter.ai
+// @connect       api.1min.ai
 // @connect       router.requesty.ai
 // @connect       localhost
 // @connect       127.0.0.1
 // @run-at        document-end
 // ==/UserScript==
+// Includes icon path data from Lucide (ISC License,
+// Copyright (c) 2026 Lucide Icons and Contributors) and from Feather Icons
+// (MIT License, Copyright (c) 2013-present Cole Bemis).
 
 `;
 
@@ -329,7 +352,11 @@ const userscriptWebpack = (config, env) => {
             pure_funcs: ["console.debug"],
           },
           format: {
-            comments: false, // 移除所有其他代码注释
+            // 仅保留 /*! 法律注释（生成物的 Lucide ISC / Feather MIT 声明），
+            // 其余注释剥除：油猴分发件无 .license.txt 兜底，法律声明必须
+            // 内联存活。
+            comments: (_node, comment) =>
+              /^!|@license|@preserve|^\**@/.test(comment.value),
             preamble: banner, // 头部强制置入油猴 Meta 信息
           },
         },
@@ -641,18 +668,24 @@ module.exports = {
     const onAfterSetupMiddleware = config.onAfterSetupMiddleware;
     const setupMiddlewares = config.setupMiddlewares;
 
-    if (onBeforeSetupMiddleware || onAfterSetupMiddleware) {
-      config.setupMiddlewares = (middlewares, devServer) => {
-        if (onBeforeSetupMiddleware) onBeforeSetupMiddleware(devServer);
-        const nextMiddlewares = setupMiddlewares
-          ? setupMiddlewares(middlewares, devServer)
-          : middlewares;
-        if (onAfterSetupMiddleware) onAfterSetupMiddleware(devServer);
-        return nextMiddlewares;
-      };
-      delete config.onBeforeSetupMiddleware;
-      delete config.onAfterSetupMiddleware;
-    }
+    const prevSetupMiddlewares = config.setupMiddlewares;
+    config.setupMiddlewares = (middlewares, devServer) => {
+      if (onBeforeSetupMiddleware) onBeforeSetupMiddleware(devServer);
+      // 开发态访问 /privacy.html 时交由主页 React SPA 的 index.html 渲染（共用 Header 与主题）
+      devServer.app.use((req, _res, next) => {
+        if (/^\/privacy(?:\.html)?$/i.test(req.path)) {
+          req.url = "/index.html";
+        }
+        next();
+      });
+      const nextMiddlewares = prevSetupMiddlewares
+        ? prevSetupMiddlewares(middlewares, devServer)
+        : middlewares;
+      if (onAfterSetupMiddleware) onAfterSetupMiddleware(devServer);
+      return nextMiddlewares;
+    };
+    delete config.onBeforeSetupMiddleware;
+    delete config.onAfterSetupMiddleware;
 
     return config;
   },

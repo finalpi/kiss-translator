@@ -7,7 +7,9 @@ import { tryClearCaches } from "../../libs/cache";
 import { saveRule } from "../../libs/rules";
 import { isCurrentPopupDocument } from "../../libs/popupDocument";
 import { getRulesWithDefault } from "../../libs/storage";
+import * as focusModality from "../../hooks/focusModality";
 import {
+  MSG_AREA_SELECT_TRANSLATE,
   MSG_RULE_EDITOR,
   MSG_SAVE_RULE,
   MSG_TRANS_GETRULE,
@@ -117,8 +119,8 @@ async function flushEffects() {
   });
 }
 
-function styleChoices() {
-  return [...document.body.querySelectorAll(".kt-popup-style-chip")];
+function styleChoices(root = document.body) {
+  return [...root.querySelectorAll(".kt-popup-style-chip")];
 }
 
 function openStyleMenu(container) {
@@ -147,9 +149,25 @@ async function selectScope(container, pattern) {
   await act(async () => choice.click());
 }
 
-function renderPopupCont(props = {}, { statefulRule = false } = {}) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
+function renderPopupCont(
+  props = {},
+  { statefulRule = false, shadow = false } = {}
+) {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  let container;
+  if (shadow) {
+    // 生产拓扑（tranbox.js/shadowDomManager.js 同款）：light 宿主 div 自身无
+    // class、无 .kt-m3-root；扩展 UI 与 .kt-m3-root 全部挂在 host.shadowRoot 内。
+    const shadowRoot = host.attachShadow({ mode: "open" });
+    const shadowBox = document.createElement("div");
+    shadowBox.className = "kt-m3-root";
+    shadowRoot.appendChild(shadowBox);
+    container = document.createElement("div");
+    shadowBox.appendChild(container);
+  } else {
+    container = host;
+  }
   const root = createRoot(container);
   const setting = {
     transApis: [
@@ -214,6 +232,8 @@ function renderPopupCont(props = {}, { statefulRule = false } = {}) {
 
   return {
     container,
+    host,
+    focusRoot: container.getRootNode(),
     updateRuntimeSetting(nextSetting) {
       act(() => updateLiveSetting(nextSetting));
     },
@@ -222,7 +242,7 @@ function renderPopupCont(props = {}, { statefulRule = false } = {}) {
     },
     cleanup() {
       act(() => root.unmount());
-      container.remove();
+      host.remove();
     },
   };
 }
@@ -720,7 +740,7 @@ describe("PopupCont capability parity", () => {
     expect(onPageUnavailable).not.toHaveBeenCalled();
   });
 
-  test("real touch controls appear below the hero and use the page receiver", async () => {
+  test("real touch controls share the three-column rule action row and use the page receiver", async () => {
     mockRealTouchControl = true;
     window.PointerEvent = MouseEvent;
     Object.defineProperty(navigator, "maxTouchPoints", {
@@ -739,6 +759,23 @@ describe("PopupCont capability parity", () => {
       await flushEffects();
       const control = view.container.querySelector("[data-kiss-touch-ui]");
       const hero = view.container.querySelector(".kt-popup-hero");
+      const row = view.container.querySelector(".kt-popup-rule-actions--touch");
+      expect(row).not.toBeNull();
+      expect(
+        Array.from(row.children).map(
+          (child) => child.className || child.getAttribute("data-kiss-touch-ui")
+        )
+      ).toEqual([
+        "kt-popup-editor-button",
+        "kt-popup-save-button",
+        expect.any(String),
+      ]);
+      expect(control.closest(".kt-popup-rule-actions--touch")).toBe(row);
+      expect(control.querySelector("label")).toBeNull();
+      expect(
+        view.container.querySelectorAll("[data-kiss-touch-ui]")
+      ).toHaveLength(1);
+
       expect(
         hero.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING
       ).toBeTruthy();
@@ -901,7 +938,7 @@ describe("PopupCont capability parity", () => {
               new MouseEvent("mousedown", { bubbles: true, button: 0 })
             )
         );
-        act(() => document.querySelector('[data-value="swipe"]').click());
+        act(() => document.querySelector('[data-value="swipe-right"]').click());
         if (transition === "navigation") {
           isCurrentPopupDocument.mockResolvedValue(false);
         } else if (transition === "hidden" || transition === "reshown") {
@@ -1051,6 +1088,66 @@ describe("PopupCont capability parity", () => {
 
       await act(async () => {
         resolveOpen({ ruleEditorOpened: true });
+        await Promise.resolve();
+      });
+      expect(closeWindow).toHaveBeenCalledTimes(1);
+    } finally {
+      view.cleanup();
+      closeWindow.mockRestore();
+    }
+  });
+
+  test("opens area selection from the content popup without closing the page", async () => {
+    const processActions = jest.fn(() => ({ areaSelectOpened: true }));
+    const closeWindow = jest
+      .spyOn(window, "close")
+      .mockImplementation(() => {});
+    const view = renderPopupCont({ processActions, isContent: true });
+    try {
+      await flushEffects();
+      const areaSelectBtn = view.container.querySelector(
+        ".kt-popup-area-select-button"
+      );
+
+      await act(async () => areaSelectBtn.click());
+
+      expect(processActions).toHaveBeenCalledWith({
+        action: MSG_AREA_SELECT_TRANSLATE,
+      });
+      expect(mockSendTopFrameMsg).not.toHaveBeenCalled();
+      expect(closeWindow).not.toHaveBeenCalled();
+      expect(view.container.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      view.cleanup();
+      closeWindow.mockRestore();
+    }
+  });
+
+  test("waits for the area selection message before closing the extension popup", async () => {
+    mockIsExt = true;
+    let resolveOpen;
+    mockSendTopFrameMsg.mockImplementation(
+      () => new Promise((resolve) => (resolveOpen = resolve))
+    );
+    const closeWindow = jest
+      .spyOn(window, "close")
+      .mockImplementation(() => {});
+    const view = renderPopupCont();
+    try {
+      await flushEffects();
+      const areaSelectBtn = view.container.querySelector(
+        ".kt-popup-area-select-button"
+      );
+
+      act(() => areaSelectBtn.click());
+
+      expect(mockSendTopFrameMsg).toHaveBeenCalledWith(
+        MSG_AREA_SELECT_TRANSLATE
+      );
+      expect(closeWindow).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveOpen({ areaSelectOpened: true });
         await Promise.resolve();
       });
       expect(closeWindow).toHaveBeenCalledTimes(1);
@@ -2097,6 +2194,100 @@ describe("PopupCont capability parity", () => {
         action: MSG_TRANS_PUTRULE,
         args: { textStyle: "style_3" },
       });
+    } finally {
+      view.cleanup();
+    }
+  });
+
+  test("style menu hands initial focus to the selected chip and keeps arrow-key navigation", async () => {
+    const view = renderPopupCont({}, { statefulRule: true });
+    try {
+      await flushEffects();
+      openStyleMenu(view.container);
+      // openStyleMenu() 后用 rAF 冲刷两轮，锁定修复后的最终焦点归属：
+      // 聚焦 effect（placement 布尔依赖）与 focusFirstItem 兜底都挂 rAF。
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      const selected = document.activeElement;
+      expect(selected.getAttribute("aria-pressed")).toBe("true");
+      // 方向键仍可在样式网格内移动（activeElement 守卫不得把焦点抢回 MenuList）。
+      act(() => {
+        selected.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })
+        );
+      });
+      // 相邻 chip 按下标确定性断言：chip 清单即 styleChoices() 返回的
+      // .kt-popup-style-chip DOM 序（源自 mockStyles 七项固定清单 style_0..
+      // style_6）；选中项经 aria-pressed 结构选取，不做字面量固化。
+      const choices = styleChoices();
+      const selectedIndex = choices.indexOf(selected);
+      expect(document.activeElement).toBe(
+        choices[(selectedIndex + 1) % choices.length]
+      );
+      expect(document.activeElement.closest("button")).not.toBeNull();
+    } finally {
+      view.cleanup();
+    }
+  });
+
+  test("style menu initial focus asks the browser to scroll the selected chip into view", async () => {
+    // 契约：paper 为 overflow-y:auto，内容超高时 scriptFocus 须以
+    // preventScroll:false 聚焦选中 chip，令其滚入可视区；否则重开菜单时
+    // 焦点落在视区外的选中项，方向键首跳行为脱靶。
+    const focusSpy = jest.spyOn(focusModality, "scriptFocus");
+    const view = renderPopupCont({}, { statefulRule: true });
+    try {
+      await flushEffects();
+      openStyleMenu(view.container);
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      const call = focusSpy.mock.calls.find(
+        ([el]) => el && el.getAttribute?.("aria-pressed") === "true"
+      );
+      expect(call).toBeDefined();
+      expect(call[1]).toEqual({ preventScroll: false });
+    } finally {
+      focusSpy.mockRestore();
+      view.cleanup();
+    }
+  });
+
+  test("style menu keeps focus on the selected chip inside a shadow tree (production topology)", async () => {
+    // tranbox/shadowDomManager 生产拓扑下 .kt-m3-root 位于 host.shadowRoot
+    // 内，document.activeElement 被重定向为 host，light 夹具（renderPopupCont 默认
+    // 直接挂 body）永远测不出该重定向。本用例复刻生产挂载形态，锁定 9b 守卫在
+    // shadow 域同样不得把焦点从选中 chip 抢回 MenuList。
+    const view = renderPopupCont({}, { statefulRule: true, shadow: true });
+    try {
+      await flushEffects();
+      openStyleMenu(view.container);
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      const focused = view.focusRoot.activeElement;
+      expect(focused.getAttribute("aria-pressed")).toBe("true");
+      expect(document.activeElement).toBe(view.host);
+      act(() => {
+        focused.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })
+        );
+      });
+      const choices = styleChoices(view.host.shadowRoot);
+      const selectedIndex = choices.indexOf(focused);
+      expect(view.focusRoot.activeElement).toBe(
+        choices[(selectedIndex + 1) % choices.length]
+      );
     } finally {
       view.cleanup();
     }

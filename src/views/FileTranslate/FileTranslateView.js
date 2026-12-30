@@ -1,15 +1,18 @@
+import { hasReusableImageTranslation } from "../../providers/imageResult";
 import { logger } from "../../libs/log";
 import {
+  requiresStructuredImageHost,
   recognitionFeature,
   recognitionOptions,
   hasCompleteCoordinates,
 } from "../../fileTranslation/recognition";
 import { isApiConfigured } from "../../config/serviceSelection";
 import { supportsApiCapability } from "../../config/serviceSelection";
-import { runTranslationTasks } from "../../libs/translationTasks";
+import { runBoundedTranslationTasks } from "../../libs/translationTasks";
 import { FILE_TRANSLATE_I18N } from "../../config/locales/fileTranslate";
 import {
   downloadOnlineFile,
+  releaseOnlineFile,
   onlineFileUrl,
 } from "../../fileTranslation/onlineFile";
 import {
@@ -30,25 +33,30 @@ import Grid from "@mui/material/Grid";
 import Snackbar from "@mui/material/Snackbar";
 import Switch from "@mui/material/Switch";
 import FormControlLabel from "@mui/material/FormControlLabel";
+import FormHelperText from "@mui/material/FormHelperText";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
-import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
-import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRounded";
-import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
-import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
-import StopRoundedIcon from "@mui/icons-material/StopRounded";
-import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
-import ContentPasteRoundedIcon from "@mui/icons-material/ContentPasteRounded";
-import FileDownloadRoundedIcon from "@mui/icons-material/FileDownloadRounded";
-import ZoomInRoundedIcon from "@mui/icons-material/ZoomInRounded";
-import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
+import {
+  CloudUploadRoundedIcon,
+  InsertDriveFileRoundedIcon,
+  ImageRoundedIcon,
+  PlayArrowRoundedIcon,
+  StopRoundedIcon,
+  ContentCopyRoundedIcon,
+  ContentPasteRoundedIcon,
+  FileDownloadRoundedIcon,
+  ZoomInRoundedIcon,
+  WarningAmberRoundedIcon,
+  ArrowDropDownRoundedIcon,
+  MenuBookRoundedIcon,
+  PictureAsPdfRoundedIcon,
+} from "../../components/icons";
 
 import ButtonGroup from "@mui/material/ButtonGroup";
 import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
-import ArrowDropDownRoundedIcon from "@mui/icons-material/ArrowDropDownRounded";
 import Dialog from "@mui/material/Dialog";
 import DialogTitle from "@mui/material/DialogTitle";
 import DialogContent from "@mui/material/DialogContent";
@@ -70,6 +78,7 @@ import {
   translateMarkdown,
   translateEntireTxt,
   translateEntireMarkdown,
+  maskCodeAndMathBlocks,
   splitMarkdownBlocks,
   renderMarkdownBlocksToHtml,
   generateStandaloneHtml,
@@ -77,6 +86,7 @@ import {
   translateEpubChapter,
   translateEpubBook,
   exportEpubFromChapterStates,
+  collectEpubTitles,
   injectFooterIntoXhtml,
 } from "../../libs/fileTranslate";
 import * as fflate from "fflate";
@@ -84,21 +94,61 @@ import {
   parseXhtmlToDoc,
   serializeDocToXhtml,
   embedEpubImagesAsDataUrls,
+  readEpubImages,
   sanitizeEpubMarkup,
 } from "../../libs/epub/epubDomHandler";
 import EpubReaderView from "./EpubReaderView";
+import {
+  imageDecodePlan,
+  readImageDimensions,
+  resizeFileTranslationImage,
+} from "../../fileTranslation/imageDimensions";
+import {
+  cleanDocumentSessions,
+  createDocumentSession,
+} from "../../fileTranslation/documentSession";
+import { readEpubEntry } from "../../libs/epub/epubArchive";
+import { finishEpubChapterTranslation } from "../../libs/epub/epubChapterTranslationState";
+import {
+  EPUB_DISK_CACHE_ENABLED,
+  epubDiskCachePaths,
+  prepareEpubDiskCache,
+} from "../../libs/epub/epubDiskCache";
+import { getEpubExportChapterSnapshot } from "../../libs/epub/epubExportSnapshot";
+import {
+  LARGE_EPUB_CHAPTER,
+  epubPartMarkup,
+  epubPartRoot,
+  readEpubBody,
+  storedEpubParts,
+} from "../../libs/epub/epubSections";
+import { downloadEpubArchive } from "../../libs/epub/epubStreamExport";
+import {
+  writeFileChunks,
+  writeFileDownload,
+} from "../../fileTranslation/fileOutput";
+import {
+  LARGE_TEXT_BYTES,
+  MAX_ENTIRE_TEXT,
+} from "../../fileTranslation/textSections";
+import LargeTextWorkspace from "./LargeTextWorkspace";
+import { startTextTranslationTask } from "./textTranslationTask";
 import FileTranslateToolbar from "./FileTranslateToolbar";
 import FileTranslateSettings from "./FileTranslateSettings";
 import LocalServiceNotice from "../../components/LocalServiceNotice";
-import MenuBookRoundedIcon from "@mui/icons-material/MenuBookRounded";
-import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
 import { SettingsSelect } from "../Options/SettingsCard";
 import ScenePromptSelect from "./ScenePromptSelect";
 import { isPluginPromptSlug } from "../../providers/defaultPrompts";
 import ImageViewerDialog from "./ImageViewerDialog";
 import ImageSourcePreview, { hasImagePolygon } from "./ImageSourcePreview";
 import { recognizeImageWithLayout } from "../../fileTranslation/imageLayout";
-import { availableApiForScene } from "../../config/serviceSelection";
+import {
+  canReuseImageRecognition,
+  clearImageFallbackTranslations,
+  fileTranslationKeyFor,
+  imageLayoutApi,
+  imageRecognitionSettings,
+} from "../../fileTranslation/resultSettings";
 
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 function getFileMode(file) {
@@ -132,52 +182,6 @@ function getRawStyleCode(styleSlug, allTextStyles) {
   if (!styleSlug || styleSlug === "style_none") return "";
   const found = allTextStyles?.find((s) => s.styleSlug === styleSlug);
   return found?.styleCode || builtinStylesMap[styleSlug] || "";
-}
-
-/**
- * 提取当前 EPUB 各章节实际导出正文与状态的快照，用于导出结果精确缓存与失效比对
- */
-function getEpubExportChapterSnapshot(
-  epubBookOrSpine,
-  chapterStates,
-  mode,
-  currentToLang,
-  navItemHref,
-  ncxItemHref
-) {
-  const isBook =
-    epubBookOrSpine &&
-    !Array.isArray(epubBookOrSpine) &&
-    epubBookOrSpine.spineItems;
-  const spineItems = isBook
-    ? epubBookOrSpine.spineItems
-    : epubBookOrSpine || [];
-  const navHref = navItemHref || (isBook ? epubBookOrSpine.navItemHref : null);
-  const ncxHref = ncxItemHref || (isBook ? epubBookOrSpine.ncxItemHref : null);
-
-  const snapshot = {};
-  const allPaths = new Set(spineItems.map((s) => s.fullPath));
-  if (navHref) allPaths.add(navHref);
-  if (ncxHref) allPaths.add(ncxHref);
-
-  for (const path of allPaths) {
-    const state = chapterStates?.[path];
-    const isLangMatch =
-      !state?.targetLang ||
-      !currentToLang ||
-      state.targetLang === currentToLang;
-    const isDone = state?.status === "done" && isLangMatch;
-    const content = isDone
-      ? mode === "target"
-        ? state?.targetXhtml || state?.targetHtml || ""
-        : state?.bilingualXhtml || state?.bilingualHtml || ""
-      : "";
-    snapshot[path] = {
-      status: isLangMatch ? state?.status || "idle" : "idle",
-      content,
-    };
-  }
-  return snapshot;
 }
 
 /**
@@ -225,6 +229,7 @@ export default function FileTranslateView() {
     i18n,
     uiLang,
     patchScene: saveScene,
+    waitForSceneSave,
     allTextStyles,
     openSettings: openOptionsPage,
   } = useFileTranslation();
@@ -298,8 +303,11 @@ export default function FileTranslateView() {
     );
   const [showImageRegions, setShowImageRegions] = useState(true);
   const selectedImageRows = rows.filter(
-    (row) => row.enabled !== false && row.source?.trim()
+    (row) =>
+      row.enabled !== false &&
+      (row.source?.trim() || row.target?.trim() || row.error)
   );
+  const hasImageOriginal = rows.some((row) => row.source?.trim());
   const imageTranslationComplete =
     selectedImageRows.length > 0 &&
     selectedImageRows.every((row) => row.translated);
@@ -419,31 +427,19 @@ export default function FileTranslateView() {
 
   const hasLayoutService = layoutApis.length > 0;
 
+  const renderedImageRecognition = imageRecognitionSettings(scene, context);
   const activeLayoutApi = useMemo(() => {
-    const api = scene.layoutApiSlug
-      ? availableApiForScene(
-          scene,
-          setting?.transApis || [],
-          "analyzeLayout",
-          {
-            installedModels: new Set(
-              context.models
-                .filter((model) => model.state === "installed")
-                .map((model) => model.id)
-            ),
-          },
-          "layoutApiSlug"
-        )
-      : layoutApis.find((api) => api.layoutAvailable !== false);
-    return api?.layoutAvailable !== false ? api : undefined;
-  }, [scene, setting?.transApis, context.models, layoutApis]);
+    if (mode === "image") return renderedImageRecognition.layoutApi;
+    if (scene.layoutApiSlug) return imageLayoutApi(scene, context);
+    return layoutApis.find((api) => api.layoutAvailable !== false);
+  }, [scene, context, layoutApis, mode, renderedImageRecognition.layoutApi]);
 
   const currentLayoutSlug = hasLayoutService
     ? scene.layoutApiSlug || activeLayoutApi?.apiSlug || ""
     : "";
 
   const handleLayoutServiceChange = (newSlug) => {
-    if (!newSlug) return;
+    if (!newSlug && mode !== "image") return;
     const targetApi = layoutApis.find((api) => api.apiSlug === newSlug);
     patchScene({
       layoutApiSlug: newSlug,
@@ -457,7 +453,7 @@ export default function FileTranslateView() {
   };
 
   const layoutSelectOptions = useMemo(() => {
-    if (!hasLayoutService) {
+    if (!hasLayoutService && mode !== "image") {
       return [
         {
           value: "",
@@ -477,6 +473,11 @@ export default function FileTranslateView() {
           : ""
       }${api.layoutAvailable === false ? ` (${i18n("api_unavailable_here", "unavailable here")})` : ""}`,
     }));
+    if (mode === "image")
+      options.unshift({
+        value: "",
+        label: i18n("layout_disabled", "不调用独立界面分析服务"),
+      });
     if (
       currentLayoutSlug &&
       !options.some((o) => o.value === currentLayoutSlug)
@@ -489,6 +490,7 @@ export default function FileTranslateView() {
     return options;
   }, [
     hasLayoutService,
+    mode,
     layoutApis,
     currentLayoutSlug,
     i18n,
@@ -507,9 +509,27 @@ export default function FileTranslateView() {
 
   const [translateMenuAnchor, setTranslateMenuAnchor] = useState(null);
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
+  const [confirmSegmented, setConfirmSegmented] = useState(false);
+  const largeTextWorkspace = useRef(null);
+  const [largeTextReady, setLargeTextReady] = useState(false);
+  const largeText =
+    (mode === "txt" || mode === "markdown") &&
+    file?.size >= LARGE_TEXT_BYTES &&
+    typeof file.slice(0, 0).arrayBuffer === "function";
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteError, setPasteError] = useState("");
+  const [manualText, setManualText] = useState("");
   const [onlineImport, setOnlineImport] = useState(null);
+  const [epubPreparation, setEpubPreparation] = useState(null);
+  const epubPreparationAbort = useRef(null);
+  const epubDiskCache = useRef(null);
+  const releaseEpubSource = useCallback(() => {
+    epubPreparationAbort.current?.abort();
+    epubPreparationAbort.current = null;
+    void epubDiskCache.current?.close();
+    epubDiskCache.current = null;
+  }, []);
+  useEffect(() => releaseEpubSource, [releaseEpubSource]);
   const [workspaceFullscreen, setWorkspaceFullscreen] = useState(false);
   const [pendingTextMode, setPendingTextMode] = useState(null);
   const [isEntireTranslated, setIsEntireTranslated] = useState(false);
@@ -525,65 +545,42 @@ export default function FileTranslateView() {
   const taskIdRef = useRef(0);
   const fileRef = useRef(null);
   const imageRecognition = useRef(null);
-  const imageTranslationKey = JSON.stringify({
-    fromLang: scene.fromLang,
-    toLang: scene.toLang,
-    apiSlug: scene.apiSlug,
-    promptSlug: scene.promptSlug,
-    terms: scene.terms,
-    aiTerms: scene.aiTerms,
-    termsList: scene.termsList,
-    terminologySignature: context.terminologySignatures?.[mode],
-    serviceSignature: context.services.find(
-      (api) => api.apiSlug === scene.apiSlug
-    )?.translationSignature,
-    prompt: context.prompts?.find((prompt) => prompt.slug === scene.promptSlug),
-  });
+  const preparingImage = useRef(null);
+  const documentTranslationKey = fileTranslationKeyFor(scene, context, mode);
+  const imageTranslationKey = fileTranslationKeyFor(scene, context);
   const previousImageTranslationKey = useRef(imageTranslationKey);
   useEffect(() => {
     if (previousImageTranslationKey.current === imageTranslationKey) return;
     previousImageTranslationKey.current = imageTranslationKey;
-    if (mode !== "image") return;
+    if (
+      mode !== "image" ||
+      (preparingImage.current && preparingImage.current === controller.current)
+    )
+      return;
     controller.current?.abort();
     taskIdRef.current += 1;
     setBusy(false);
     setImageStage("");
     setImageFailure(null);
-    setRows((previous) =>
-      previous.map((row) => ({
-        ...row,
-        target: "",
-        translated: false,
-        translationKey: undefined,
-        error: undefined,
-      }))
-    );
+    setRows(clearImageFallbackTranslations);
     setTranslatedImageBlob(null);
     setTranslatedImageUrl("");
   }, [mode, imageTranslationKey]);
-  const recognitionPromptSlug =
-    scene.vlmPromptSlug || activeRecognitionApi?.vlmPromptSlug || "";
-  const imageRecognitionSignature = JSON.stringify({
-    layoutService: activeLayoutApi,
-    layoutApiSlug: scene.layoutApiSlug,
-    selection: recognitionSelection,
-    service: activeRecognitionApi,
-    promptSlug: recognitionPromptSlug,
-    prompt: context.prompts?.find(
-      (prompt) => prompt.slug === recognitionPromptSlug
-    ),
-  });
-  const hasCurrentImageRecognition =
-    imageRecognition.current?.ready &&
-    imageRecognition.current.file === file &&
-    imageRecognition.current.signature === imageRecognitionSignature;
+  const { signature: imageRecognitionSignature } = renderedImageRecognition;
+  const hasCurrentImageRecognition = canReuseImageRecognition(
+    imageRecognition.current,
+    file,
+    imageRecognitionSignature
+  );
   useEffect(() => {
     const previous = imageRecognition.current;
     if (
       !previous ||
       (mode === "image" &&
         previous.file === file &&
-        previous.signature === imageRecognitionSignature)
+        (previous.signature === imageRecognitionSignature ||
+          (preparingImage.current &&
+            preparingImage.current === controller.current)))
     )
       return;
     controller.current?.abort();
@@ -598,6 +595,27 @@ export default function FileTranslateView() {
     setTranslatedImageUrl("");
   }, [mode, file, imageRecognitionSignature]);
   const epubExportCacheRef = useRef(new Map());
+  const epubStore = useRef(null);
+  const epubDownload = useRef(null);
+  const currentChapterRef = useRef(currentChapterIndex);
+  currentChapterRef.current = currentChapterIndex;
+  const loadEpubChapter = useCallback(
+    (path) => epubStore.current?.get(path),
+    []
+  );
+  const resetEpubStorage = () => {
+    epubDownload.current?.abort();
+    epubStore.current?.close();
+    epubStore.current = null;
+  };
+  useEffect(
+    () => () => {
+      epubDownload.current?.abort();
+      epubStore.current?.close();
+      epubStore.current = null;
+    },
+    []
+  );
 
   // 监听文件或图书切换，清空 EPUB 导出缓存
   useEffect(() => {
@@ -608,22 +626,38 @@ export default function FileTranslateView() {
   const lastLangsRef = useRef({
     fromLang: scene?.fromLang,
     toLang: scene?.toLang,
+    mode,
+    key: documentTranslationKey,
   });
   useEffect(() => {
     const prev = lastLangsRef.current;
-    if (prev.toLang !== scene?.toLang || prev.fromLang !== scene?.fromLang) {
+    lastLangsRef.current = {
+      fromLang: scene?.fromLang,
+      toLang: scene?.toLang,
+      mode,
+      key: documentTranslationKey,
+    };
+    const documentChanged =
+      prev.mode === mode &&
+      prev.key !== documentTranslationKey &&
+      (mode === "epub" || largeText);
+    if (
+      documentChanged ||
+      prev.toLang !== scene?.toLang ||
+      prev.fromLang !== scene?.fromLang
+    ) {
+      // Image tasks compare languages as part of their saved settings snapshot.
+      if (mode === "image") return;
       controller.current?.abort();
       taskIdRef.current += 1;
       setBusy(false);
       setError("");
       setChapterStates({});
+      resetEpubStorage();
+      setLargeTextReady(false);
       epubExportCacheRef.current.clear();
-      lastLangsRef.current = {
-        fromLang: scene?.fromLang,
-        toLang: scene?.toLang,
-      };
     }
-  }, [scene?.fromLang, scene?.toLang]);
+  }, [mode, scene?.fromLang, scene?.toLang, largeText, documentTranslationKey]);
 
   // 左右两栏按百分比联动滚动（通过互斥锁防循环触发）
   const handleLeftScroll = () => {
@@ -695,7 +729,16 @@ export default function FileTranslateView() {
   }, [translatedImageUrl]);
 
   // 组件卸载时自动终止正在进行的翻译任务
-  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(
+    () => () => {
+      controller.current?.abort();
+      releaseOnlineFile(fileRef.current);
+    },
+    []
+  );
+  useEffect(() => {
+    void cleanDocumentSessions().catch(() => {});
+  }, []);
   useEffect(() => {
     if (!connected) controller.current?.abort();
   }, [connected]);
@@ -799,12 +842,16 @@ export default function FileTranslateView() {
     setOnlineImport({ loading: true });
     try {
       const downloaded = await downloadOnlineFile(url, download.signal);
-      if (onlineDownload.current !== download) return;
+      if (onlineDownload.current !== download) {
+        releaseOnlineFile(downloaded);
+        return;
+      }
       const { select, maxImageFileMB } = onlineFileTarget.current;
       if (
         getFileMode(downloaded) === "image" &&
         downloaded.size > maxImageFileMB * 1024 ** 2
       ) {
+        releaseOnlineFile(downloaded);
         setOnlineImport({
           error: i18n(
             "file_online_image_limit",
@@ -832,10 +879,10 @@ export default function FileTranslateView() {
     }
   };
 
-  const pastedTextFile = (text) =>
-    new File([text], i18n("file_pasted_text_name", "粘贴文本.txt"), {
-      type: "text/plain",
-    });
+  const textFile = (
+    text,
+    name = i18n("file_pasted_text_name", "粘贴文本.txt")
+  ) => new File([text], name, { type: "text/plain" });
 
   const handlePaste = (event) => {
     event.preventDefault();
@@ -886,12 +933,16 @@ export default function FileTranslateView() {
     if (url) {
       void importOnline(url, text);
     } else {
-      selectFile(selected || pastedTextFile(text));
+      selectFile(selected || textFile(text));
     }
   };
 
   // 选入文件处理与全自动格式识别判定
   const selectFile = async (selected) => {
+    void cleanDocumentSessions().catch(() => {});
+    resetEpubStorage();
+    releaseEpubSource();
+    setEpubPreparation(null);
     cancelOnlineImport();
     setWorkspaceFullscreen(false);
     setInputNotices([]);
@@ -902,12 +953,14 @@ export default function FileTranslateView() {
       controller.current.abort();
       controller.current = null;
     }
+    if (fileRef.current !== selected) releaseOnlineFile(fileRef.current);
     fileRef.current = selected || null;
     setBusy(false);
     setError("");
     resetResults();
     setProgress([0, 0]);
     setConfirmDialogOpen(false);
+    setLargeTextReady(false);
     // 开始任何异步读取前立即重置旧文件和旧结果，防止异步读取期间用旧状态启动翻译导致竞态
     setFile(null);
     setSourceText("");
@@ -946,14 +999,70 @@ export default function FileTranslateView() {
           throw new Error(
             `图片文件超过 ${context.limits.maxImageFileMB} MB 上限`
           );
+        const plan = await imageDecodePlan(selected);
+        if (taskIdRef.current !== currentTaskId) return;
+        if (plan.resize) {
+          if (
+            !window.confirm(
+              i18n(
+                "file_image_resize_confirm",
+                "图片尺寸过大。缩小后识别、翻译和导出译图？"
+              )
+            )
+          ) {
+            releaseOnlineFile(selected);
+            fileRef.current = null;
+            return;
+          }
+          const resized = await resizeFileTranslationImage(selected);
+          const resizedDimensions = await readImageDimensions(resized);
+          if (taskIdRef.current !== currentTaskId) return;
+          if (
+            context.limits &&
+            resized.size > context.limits.maxImageFileMB * 1024 ** 2
+          )
+            throw new Error(
+              `缩小后的图片仍超过 ${context.limits.maxImageFileMB} MB 上限`
+            );
+          releaseOnlineFile(selected);
+          const extension =
+            resized.type === "image/jpeg"
+              ? ".jpg"
+              : resized.type === "image/webp"
+                ? ".webp"
+                : ".png";
+          selected = new File(
+            [resized],
+            selected.name.replace(/\.[^.]+$/, "") + extension,
+            {
+              type: resized.type,
+            }
+          );
+          fileRef.current = selected;
+          setInputNotices([
+            i18n(
+              "file_image_resized_notice",
+              "图片已缩小至 {0}，识别和导出将使用此尺寸。"
+            ).replace(
+              "{0}",
+              `${resizedDimensions.width}×${resizedDimensions.height}`
+            ),
+          ]);
+        }
       } catch (err) {
-        if (taskIdRef.current === currentTaskId) setError(err.message);
+        if (taskIdRef.current === currentTaskId) {
+          releaseOnlineFile(selected);
+          fileRef.current = null;
+          setError(err.message);
+        }
         return;
       }
       if (taskIdRef.current !== currentTaskId) return;
     }
 
     if (!nextMode) {
+      releaseOnlineFile(selected);
+      fileRef.current = null;
       setFile(null);
       setSourceText("");
       setPreview("");
@@ -969,7 +1078,9 @@ export default function FileTranslateView() {
     if (isEpub) {
       try {
         let buffer;
-        if (typeof selected.arrayBuffer === "function") {
+        if (typeof selected.slice(0, 0).arrayBuffer === "function") {
+          buffer = selected;
+        } else if (typeof selected.arrayBuffer === "function") {
           buffer = await selected.arrayBuffer();
         } else {
           buffer = await new Promise((resolve, reject) => {
@@ -983,6 +1094,31 @@ export default function FileTranslateView() {
 
         const book = await parseEpubBook(buffer);
         if (taskIdRef.current !== currentTaskId) return;
+
+        if (EPUB_DISK_CACHE_ENABLED && navigator.storage?.getDirectory) {
+          const paths = epubDiskCachePaths(book);
+          if (paths.length) {
+            const preparation = new AbortController();
+            epubPreparationAbort.current = preparation;
+            setEpubPreparation([0, paths.length]);
+            const cached = await prepareEpubDiskCache(
+              book,
+              paths,
+              preparation.signal,
+              (done, total) => {
+                if (epubPreparationAbort.current === preparation)
+                  setEpubPreparation([done, total]);
+              }
+            );
+            if (epubPreparationAbort.current !== preparation) {
+              void cached?.close();
+              return;
+            }
+            epubPreparationAbort.current = null;
+            epubDiskCache.current = cached;
+            setEpubPreparation(null);
+          }
+        }
 
         setMode("epub");
         setFile(selected);
@@ -998,6 +1134,15 @@ export default function FileTranslateView() {
 
     if (nextMode === "txt" || nextMode === "markdown") {
       try {
+        if (
+          selected.size >= LARGE_TEXT_BYTES &&
+          typeof selected.slice(0, 0).arrayBuffer === "function"
+        ) {
+          setFile(selected);
+          initializeTextPreview(nextMode, "");
+          setResultViewMode("source");
+          return;
+        }
         const content = await readTxtFile(selected);
         if (taskIdRef.current !== currentTaskId) return;
 
@@ -1057,12 +1202,17 @@ export default function FileTranslateView() {
 
   // 清除已选文件，重置回未上传状态（彻底中止旧任务控制器并自增 taskId 阻断异步回调）
   const handleClearFile = () => {
+    taskIdRef.current += 1;
+    resetEpubStorage();
+    setLargeTextReady(false);
     cancelOnlineImport();
+    releaseEpubSource();
+    setEpubPreparation(null);
     setWorkspaceFullscreen(false);
     setPendingTextMode(null);
-    taskIdRef.current += 1;
     controller.current?.abort();
     controller.current = null;
+    releaseOnlineFile(fileRef.current);
     fileRef.current = null;
     setBusy(false);
     setConfirmDialogOpen(false);
@@ -1126,8 +1276,19 @@ export default function FileTranslateView() {
           ? getBilingualText()
           : resultText || resultRows.map((r) => r.target).join("\n\n");
 
+  const downloadLargeText = (format) => {
+    const currentTask = taskIdRef.current;
+    void largeTextWorkspace.current
+      ?.download(resultViewMode, format)
+      .catch((error) => {
+        if (currentTask === taskIdRef.current && error.name !== "AbortError")
+          setError(error.message);
+      });
+  };
+
   // 下载 Markdown 格式文件 (.md)
   const handleDownloadMd = () => {
+    if (largeText) return downloadLargeText("md");
     const baseName = file?.name
       ? file.name.replace(/\.[^.]+$/, "")
       : "translation";
@@ -1144,6 +1305,7 @@ export default function FileTranslateView() {
 
   // 导出单文件独立 HTML 网页 (.html)
   const handleDownloadHtml = () => {
+    if (largeText) return downloadLargeText("html");
     const baseName = file?.name
       ? file.name.replace(/\.[^.]+$/, "")
       : "translation";
@@ -1175,6 +1337,7 @@ export default function FileTranslateView() {
 
   // 下载当前激活结果文件
   const handleDownload = () => {
+    if (largeText) return downloadLargeText(mode);
     const baseName = file?.name
       ? file.name.replace(/\.[^.]+$/, "")
       : "translation";
@@ -1200,9 +1363,39 @@ export default function FileTranslateView() {
     downloadText(`${baseName}-${suffix}.txt`, content);
   };
 
+  const streamEpubDownload = async (mode) => {
+    epubDownload.current?.abort();
+    const abort = new AbortController();
+    epubDownload.current = abort;
+    const store = epubStore.current;
+    try {
+      await downloadEpubArchive(
+        epubBook,
+        chapterStates,
+        (path) => store?.get(path),
+        collectEpubTitles,
+        scene,
+        {
+          textStyleCode: rawStyleCode,
+          fontFamily: readerPreferences?.fontFamily,
+          fallbackBaseName: file?.name?.replace(/\.[^.]+$/, ""),
+          uiLang: setting?.uiLang,
+          large: file?.size >= 32 * 1024 ** 2,
+          signal: abort.signal,
+        },
+        mode
+      );
+    } catch (error) {
+      if (!abort.signal.aborted) setError(error.message || String(error));
+    } finally {
+      if (epubDownload.current === abort) epubDownload.current = null;
+    }
+  };
+
   // 下载双语 EPUB（支持全书已翻、部分已翻或纯原书调整样式导出）
   const handleDownloadBilingualEpub = () => {
     if (!epubBook) return;
+    if (epubBook.archive) return streamEpubDownload("bilingual");
 
     try {
       const fallbackBaseName = file?.name
@@ -1285,6 +1478,7 @@ export default function FileTranslateView() {
   // 下载纯译文 EPUB（支持全书已翻、部分已翻或纯原书调整样式导出）
   const handleDownloadTargetEpub = () => {
     if (!epubBook) return;
+    if (epubBook.archive) return streamEpubDownload("target");
 
     try {
       const fallbackBaseName = file?.name
@@ -1365,64 +1559,187 @@ export default function FileTranslateView() {
   };
 
   // 导出当前章节 HTML
-  const handleExportCurrentChapterHtml = () => {
+  const handleExportCurrentChapterHtml = async () => {
     const currentChapter = epubBook?.spineItems?.[currentChapterIndex];
     if (!currentChapter) return;
-    const state = chapterStates[currentChapter.fullPath];
-    const isLangMatch =
+    const currentTask = taskIdRef.current;
+    const store = epubStore.current;
+    const abort = new AbortController();
+    epubDownload.current?.abort();
+    epubDownload.current = abort;
+    const isCurrent = () =>
+      currentTask === taskIdRef.current &&
+      store === epubStore.current &&
+      !abort.signal.aborted;
+    const initialState = chapterStates[currentChapter.fullPath];
+    const matchesLanguage = (state) =>
       !state?.targetLang || !scene?.toLang || state.targetLang === scene.toLang;
-    let htmlToExport = isLangMatch
-      ? epubViewMode === "target"
-        ? state?.targetHtml || ""
+    const restoreState = async () => {
+      let state = initialState;
+      if (
+        epubViewMode !== "source" &&
+        state?.stored &&
+        matchesLanguage(state)
+      ) {
+        const saved = await store?.get(currentChapter.fullPath);
+        if (isCurrent() && !saved)
+          throw new Error("找不到已保存的 EPUB 章节译文");
+        state = { ...state, ...saved };
+      }
+      return state;
+    };
+    try {
+      if (
+        epubBook.archive &&
+        (initialState?.parts ||
+          epubBook.archive.size(currentChapter.fullPath) > LARGE_EPUB_CHAPTER)
+      ) {
+        const fileName = `${epubBook.title || "book"}-${currentChapter.title || currentChapterIndex + 1}`;
+        const mode = epubViewMode;
+        const lang = mode === "source" ? scene.fromLang : scene.toLang;
+        const encode = new TextEncoder();
+        async function* htmlChunks() {
+          const marker = "<!-- EPUB_CHAPTER_BODY -->";
+          const [head, tail] = generateStandaloneHtml(
+            marker,
+            fileName,
+            rawStyleCode,
+            lang
+          ).split(marker);
+          const state = await restoreState();
+          if (!isCurrent()) throw new DOMException("已取消", "AbortError");
+          yield encode.encode(head);
+          const parts =
+            state?.parts && matchesLanguage(state) && mode !== "source"
+              ? storedEpubParts(state.parts, store?.get, mode, abort.signal)
+              : readEpubBody(
+                  epubBook.archive,
+                  currentChapter.fullPath,
+                  abort.signal
+                );
+          let closeWrapper = "";
+          for await (const part of parts) {
+            if (part.suffix !== undefined) break;
+            if (!isCurrent() || abort.signal.aborted)
+              throw new DOMException("已取消", "AbortError");
+            const doc = parseXhtmlToDoc(epubPartMarkup(part));
+            const images = await readEpubImages(
+              doc,
+              currentChapter.fullPath,
+              epubBook.archive,
+              abort.signal
+            );
+            if (!isCurrent()) throw new DOMException("已取消", "AbortError");
+            embedEpubImagesAsDataUrls(doc, currentChapter.fullPath, images);
+            const root = epubPartRoot(doc, part);
+            const startsWrapper =
+              part.opener && part.before?.endsWith(part.opener);
+            if (closeWrapper && (!part.opener || startsWrapper)) {
+              yield encode.encode(closeWrapper);
+              closeWrapper = "";
+            }
+            if (part.opener && !closeWrapper) {
+              const wrapper = root.cloneNode(false);
+              const marker = "KISS_EPUB_PART_CONTENT";
+              wrapper.textContent = marker;
+              const shell = sanitizeEpubMarkup(wrapper.outerHTML);
+              const boundary = shell.lastIndexOf(marker);
+              if (boundary !== -1) {
+                yield encode.encode(shell.slice(0, boundary));
+                closeWrapper = shell.slice(boundary + marker.length);
+              }
+            }
+            yield encode.encode(sanitizeEpubMarkup(root.innerHTML));
+          }
+          yield encode.encode(closeWrapper + injectFooterIntoXhtml(tail, lang));
+        }
+        await writeFileDownload(
+          fileName + ".html",
+          "text/html;charset=utf-8",
+          (writable) => writeFileChunks(writable, htmlChunks()),
+          {
+            large:
+              epubBook.archive.size(currentChapter.fullPath) >= 16 * 1024 ** 2,
+            signal: abort.signal,
+          }
+        );
+        return;
+      }
+      const state = await restoreState();
+      if (!isCurrent()) return;
+      let htmlToExport = matchesLanguage(state)
+        ? epubViewMode === "target"
+          ? state?.targetHtml || ""
+          : epubViewMode === "source"
+            ? state?.sourceHtml || ""
+            : state?.bilingualHtml || state?.sourceHtml || ""
         : epubViewMode === "source"
           ? state?.sourceHtml || ""
-          : state?.bilingualHtml || state?.sourceHtml || ""
-      : epubViewMode === "source"
-        ? state?.sourceHtml || ""
-        : "";
+          : "";
 
-    // 未翻译章节若无 state.sourceHtml，回退从原始 filesMap 读取
-    if (!htmlToExport && epubBook?.filesMap?.[currentChapter.fullPath]) {
-      const bytes = epubBook.filesMap[currentChapter.fullPath];
-      if (bytes) {
-        htmlToExport = fflate.strFromU8(bytes);
+      // 未翻译章节若无 state.sourceHtml，回退从原始 filesMap 读取
+      if (!htmlToExport && epubBook?.filesMap?.[currentChapter.fullPath]) {
+        const bytes = epubBook.filesMap[currentChapter.fullPath];
+        if (bytes) {
+          htmlToExport = fflate.strFromU8(bytes);
+        }
       }
-    }
+      if (!htmlToExport && epubBook.archive) {
+        htmlToExport = fflate.strFromU8(
+          await readEpubEntry(epubBook, currentChapter.fullPath, {
+            signal: abort.signal,
+          })
+        );
+      }
 
-    if (!htmlToExport) return;
-    const bookTitle = epubBook?.title || "book";
-    const chapterTitle =
-      currentChapter.title || `chapter_${currentChapterIndex + 1}`;
+      if (!isCurrent() || !htmlToExport) return;
+      const bookTitle = epubBook?.title || "book";
+      const chapterTitle =
+        currentChapter.title || `chapter_${currentChapterIndex + 1}`;
 
-    // 解析文档，内嵌离线 Base64 图片，并提取干净的 body 内容以避免嵌套完整 XHTML
-    let cleanBodyHtml = htmlToExport;
-    try {
-      const doc = parseXhtmlToDoc(htmlToExport);
-      embedEpubImagesAsDataUrls(
-        doc,
-        currentChapter.fullPath,
-        epubBook.filesMap
+      // 解析文档，内嵌离线 Base64 图片，并提取干净的 body 内容以避免嵌套完整 XHTML
+      let cleanBodyHtml = htmlToExport;
+      try {
+        const doc = parseXhtmlToDoc(htmlToExport);
+        const images = epubBook.archive
+          ? await readEpubImages(
+              doc,
+              currentChapter.fullPath,
+              epubBook.archive,
+              abort.signal
+            )
+          : epubBook.filesMap;
+        if (!isCurrent()) return;
+        embedEpubImagesAsDataUrls(doc, currentChapter.fullPath, images);
+        cleanBodyHtml = doc.body
+          ? doc.body.innerHTML
+          : serializeDocToXhtml(doc);
+      } catch {
+        cleanBodyHtml = htmlToExport;
+      }
+      if (!isCurrent()) return;
+
+      // 严格净化导出的 HTML 正文内容，彻底剥离潜在的 <script> 标签与 on* 事件属性
+      cleanBodyHtml = sanitizeEpubMarkup(cleanBodyHtml);
+
+      const exportLang =
+        epubViewMode === "source"
+          ? scene?.fromLang || setting?.uiLang || "zh-CN"
+          : scene?.toLang || setting?.uiLang || "zh-CN";
+      let standalone = generateStandaloneHtml(
+        cleanBodyHtml,
+        `${bookTitle} - ${chapterTitle}`,
+        rawStyleCode,
+        exportLang
       );
-      cleanBodyHtml = doc.body ? doc.body.innerHTML : serializeDocToXhtml(doc);
-    } catch {
-      cleanBodyHtml = htmlToExport;
+      standalone = injectFooterIntoXhtml(standalone, exportLang);
+      if (isCurrent())
+        downloadText(`${bookTitle}-${chapterTitle}.html`, standalone);
+    } catch (error) {
+      if (isCurrent()) setError(error.message);
+    } finally {
+      if (epubDownload.current === abort) epubDownload.current = null;
     }
-
-    // 严格净化导出的 HTML 正文内容，彻底剥离潜在的 <script> 标签与 on* 事件属性
-    cleanBodyHtml = sanitizeEpubMarkup(cleanBodyHtml);
-
-    const exportLang =
-      epubViewMode === "source"
-        ? scene?.fromLang || setting?.uiLang || "zh-CN"
-        : scene?.toLang || setting?.uiLang || "zh-CN";
-    let standalone = generateStandaloneHtml(
-      cleanBodyHtml,
-      `${bookTitle} - ${chapterTitle}`,
-      rawStyleCode,
-      exportLang
-    );
-    standalone = injectFooterIntoXhtml(standalone, exportLang);
-    downloadText(`${bookTitle}-${chapterTitle}.html`, standalone);
   };
 
   // 试译当前章节
@@ -1430,105 +1747,85 @@ export default function FileTranslateView() {
     if (!connected || !epubBook || busy) return;
     const currentChapter = epubBook.spineItems[currentChapterIndex];
     if (!currentChapter) return;
+    const path = currentChapter.fullPath;
 
     controller.current?.abort();
     const abort = new AbortController();
     controller.current = abort;
     const currentTaskId = ++taskIdRef.current;
+    const isCurrent = () => taskIdRef.current === currentTaskId;
+    const canUpdate = () =>
+      isCurrent() && controller.current === abort && !abort.signal.aborted;
     setBusy(true);
     setError("");
 
     setChapterStates((prev) => ({
       ...prev,
-      [currentChapter.fullPath]: {
-        ...(prev[currentChapter.fullPath] || {}),
-        status: "busy",
-      },
+      [path]: { ...prev[path], status: "busy" },
     }));
 
+    let completedResult;
     try {
-      if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
       const localContext = {
         kind: mode,
         cacheMode: ignoreCache ? "refresh" : undefined,
       };
+      if (epubBook.archive) epubStore.current ||= createDocumentSession();
 
       const result = await translateEpubChapter(
-        currentChapter.fullPath,
-        epubBook.filesMap,
+        path,
+        epubBook.archive ? epubBook : epubBook.filesMap,
         scene,
         setting,
         abort.signal,
         (done, total, detail) => {
-          if (abort.signal.aborted || taskIdRef.current !== currentTaskId)
-            return;
+          if (!canUpdate()) return;
           setProgress([done, total]);
           if (detail?.partialBilingualHtml || detail?.partialTargetHtml) {
             setChapterStates((prev) => {
-              if (taskIdRef.current !== currentTaskId) return prev;
+              if (!isCurrent()) return prev;
+              const chapter = prev[path];
               return {
                 ...prev,
-                [currentChapter.fullPath]: {
-                  ...(prev[currentChapter.fullPath] || {}),
+                [path]: {
+                  ...chapter,
                   status: "busy",
                   bilingualHtml:
-                    detail.partialBilingualHtml ||
-                    prev[currentChapter.fullPath]?.bilingualHtml,
-                  targetHtml:
-                    detail.partialTargetHtml ||
-                    prev[currentChapter.fullPath]?.targetHtml,
+                    detail.partialBilingualHtml || chapter?.bilingualHtml,
+                  targetHtml: detail.partialTargetHtml || chapter?.targetHtml,
                   bilingualXhtml:
-                    detail.partialBilingualHtml ||
-                    prev[currentChapter.fullPath]?.bilingualXhtml,
-                  targetXhtml:
-                    detail.partialTargetHtml ||
-                    prev[currentChapter.fullPath]?.targetXhtml,
+                    detail.partialBilingualHtml || chapter?.bilingualXhtml,
+                  targetXhtml: detail.partialTargetHtml || chapter?.targetXhtml,
                 },
               };
             });
           }
         },
-        localContext
+        localContext,
+        { compare: !epubBook.archive, store: epubStore.current }
       );
 
-      if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
-
-      setChapterStates((prev) => {
-        if (taskIdRef.current !== currentTaskId) return prev;
-        return {
-          ...prev,
-          [currentChapter.fullPath]: {
-            status: "done",
-            targetLang: scene.toLang,
-            sourceHtml: result.sourceHtml,
-            targetHtml: result.targetHtml,
-            bilingualHtml: result.bilingualHtml,
-            targetXhtml: result.targetXhtml || result.targetHtml,
-            bilingualXhtml: result.bilingualXhtml || result.bilingualHtml,
-          },
-        };
-      });
-    } catch (err) {
-      if (taskIdRef.current !== currentTaskId) return;
-      if (!abort.signal.aborted) {
-        setError(err?.message || String(err));
+      if (!canUpdate()) return;
+      if (epubBook.archive && !result.parts) {
+        await epubStore.current.put(path, result);
+        if (!canUpdate()) return;
       }
-      setChapterStates((prev) => {
-        if (taskIdRef.current !== currentTaskId) return prev;
-        const previousState = prev[currentChapter.fullPath];
-        if (previousState?.status === "done") {
-          return prev;
-        }
-        return {
-          ...prev,
-          [currentChapter.fullPath]: {
-            status: "idle",
-            sourceHtml: previousState?.sourceHtml || "",
-          },
-        };
-      });
+      completedResult = result;
+    } catch (err) {
+      if (canUpdate()) setError(err?.message || String(err));
     } finally {
-      if (taskIdRef.current === currentTaskId) {
+      // Cancellation can also resolve normally. Only the original task may
+      // settle its chapter, even if the next book uses the same path.
+      if (isCurrent()) {
+        setChapterStates((prev) =>
+          isCurrent()
+            ? finishEpubChapterTranslation(prev, path, {
+                result: completedResult,
+                targetLang: scene.toLang,
+                stored: Boolean(epubBook.archive),
+              })
+            : prev
+        );
         setBusy(false);
       }
       if (controller.current === abort) {
@@ -1554,6 +1851,8 @@ export default function FileTranslateView() {
         kind: mode,
         cacheMode: ignoreCache ? "refresh" : undefined,
       };
+      if (epubBook.archive) epubStore.current ||= createDocumentSession();
+      const store = epubStore.current;
 
       const result = await translateEpubBook(
         epubBook,
@@ -1589,6 +1888,17 @@ export default function FileTranslateView() {
               });
             }
           }
+          if (detail?.chapterError && detail?.currentChapter) {
+            const path = detail.currentChapter.fullPath;
+            setChapterStates((prev) =>
+              taskIdRef.current === currentTaskId
+                ? {
+                    ...prev,
+                    [path]: { status: "error", error: detail.chapterError },
+                  }
+                : prev
+            );
+          }
           if (detail?.chapterCompleted && detail?.currentChapter) {
             const chPath = detail.currentChapter.fullPath;
             setChapterStates((prev) => {
@@ -1598,23 +1908,46 @@ export default function FileTranslateView() {
                 [chPath]: {
                   status: "done",
                   targetLang: scene.toLang,
-                  bilingualHtml: detail.bilingualHtml,
-                  targetHtml: detail.targetHtml,
-                  sourceHtml: detail.sourceHtml,
-                  bilingualXhtml: detail.bilingualHtml,
-                  targetXhtml: detail.targetHtml,
+                  ...(detail.stored
+                    ? { stored: true }
+                    : {
+                        bilingualHtml: detail.bilingualHtml,
+                        targetHtml: detail.targetHtml,
+                        sourceHtml: detail.sourceHtml,
+                        bilingualXhtml: detail.bilingualHtml,
+                        targetXhtml: detail.targetHtml,
+                      }),
                 },
               };
             });
           }
         },
         localContext,
-        { textStyleCode: rawStyleCode }
+        {
+          textStyleCode: rawStyleCode,
+          ...(store && {
+            compare: false,
+            resultStore: store,
+            reuse: !ignoreCache,
+            shouldPreview: (item) =>
+              epubBook.spineItems[currentChapterRef.current]?.fullPath ===
+              item.fullPath,
+          }),
+        }
       );
 
       if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
 
-      if (result.chapterResults) {
+      if (store && result.chapterResults[epubBook.ncxItemHref]) {
+        setChapterStates((prev) => ({
+          ...prev,
+          [epubBook.ncxItemHref]: {
+            status: "done",
+            targetLang: scene.toLang,
+            stored: true,
+          },
+        }));
+      } else if (!store && result.chapterResults) {
         const nextStates = {};
         for (const [path, r] of Object.entries(result.chapterResults)) {
           nextStates[path] = {
@@ -1628,6 +1961,13 @@ export default function FileTranslateView() {
           };
         }
         setChapterStates(nextStates);
+      }
+      const failed = Object.entries(result.chapterErrors || {});
+      if (failed.length) {
+        setError(
+          `${failed.length} 个章节未翻译。${failed[0][0]}: ${failed[0][1]}`
+        );
+        return;
       }
       setSnackbar({
         open: true,
@@ -1678,6 +2018,11 @@ export default function FileTranslateView() {
   const handleStartTranslation = async (scope = "paragraph") => {
     setTranslateMenuAnchor(null);
     if (!connected || !file || busy) return;
+    if (scope === "entire" && largeText) {
+      setConfirmSegmented(true);
+      setConfirmDialogOpen(true);
+      return;
+    }
     const currentTaskId = taskIdRef.current;
     const targetFile = file;
 
@@ -1692,6 +2037,11 @@ export default function FileTranslateView() {
     }
 
     if (scope === "entire" && rawContent.length > 10000) {
+      const requestText =
+        mode === "markdown"
+          ? maskCodeAndMathBlocks(rawContent).masked
+          : rawContent;
+      setConfirmSegmented(requestText.length > MAX_ENTIRE_TEXT);
       setConfirmDialogOpen(true);
       return;
     }
@@ -1699,7 +2049,8 @@ export default function FileTranslateView() {
   };
 
   const toggleImageRegion = (index) => {
-    if (busy || !hasImagePolygon(rows[index]?.poly)) return;
+    if (busy || !hasImagePolygon(rows[index]?.regionPoly || rows[index]?.poly))
+      return;
     setRows((previous) =>
       previous.map((row, rowIndex) =>
         rowIndex === index ? { ...row, enabled: row.enabled === false } : row
@@ -1746,46 +2097,94 @@ export default function FileTranslateView() {
     let currentStage = action;
     let nextRows = rows;
     try {
+      if (action !== "synthesize") preparingImage.current = abort;
+      const snapshot =
+        (action !== "synthesize" &&
+          (await waitForSceneSave?.("image", abort.signal))) ||
+        context;
+      assertCurrent();
+      preparingImage.current = null;
+      const taskScene = {
+        ...DEFAULT_FILE_TRANSLATE_SETTING.image,
+        ...snapshot.scenes.image,
+      };
+      const taskSetting = {
+        ...setting,
+        transApis: snapshot.services,
+        fileTranslateSetting: snapshot.scenes,
+      };
+      const taskTranslationKey = fileTranslationKeyFor(taskScene, snapshot);
+      previousImageTranslationKey.current = taskTranslationKey;
+      const {
+        selection,
+        service,
+        layoutApi,
+        includesLayout,
+        promptSlug,
+        signature,
+      } = imageRecognitionSettings(taskScene, snapshot);
+      const reusableRecognition = canReuseImageRecognition(
+        imageRecognition.current,
+        file,
+        signature
+      );
+      if (action === "translate" && !reusableRecognition) {
+        imageRecognition.current = null;
+        setRows([]);
+        return;
+      }
       if (
         action === "recognize" ||
-        (action === "all" && (!hasCurrentImageRecognition || ignoreCache))
+        (action === "all" && (!reusableRecognition || ignoreCache))
       ) {
         currentStage = "recognize";
         setImageStage("recognize");
         setInputNotices([]);
         imageRecognition.current = {
           file,
-          signature: imageRecognitionSignature,
+          signature,
           ready: false,
         };
         setShowImageRegions(true);
         setRows([]);
         setResultViewMode("source");
+        if (
+          selection?.capability === "parseImage" &&
+          requiresStructuredImageHost(snapshot, service, promptSlug)
+        )
+          throw new Error(
+            i18n(
+              "file_visual_upgrade_required",
+              "请升级扩展后使用结构化视觉解析"
+            )
+          );
         const recognitionOptions = {
-          promptSlug: scene.vlmPromptSlug || "",
+          kind: "image",
+          promptSlug: taskScene.vlmPromptSlug || "",
           ...(ignoreCache && { cacheMode: "refresh" }),
         };
-        const recognized = activeLayoutApi
+        const recognized = layoutApi
           ? await recognizeImageWithLayout(file, {
               client,
-              selection: recognitionSelection,
-              layoutApi: activeLayoutApi,
-              coordinates: recognitionFeature(
-                activeRecognitionApi,
-                recognitionSelection?.capability
-              )?.coordinates,
+              selection,
+              layoutApi,
+              coordinates: recognitionFeature(service, selection?.capability)
+                ?.coordinates,
               signal: abort.signal,
               ...recognitionOptions,
             })
           : await client.recognize(
               file,
-              recognitionSelection,
+              selection,
               abort.signal,
               recognitionOptions
             );
         if (
           !recognized?.text?.trim() &&
-          !recognized?.items?.some((item) => item.text?.trim())
+          !recognized?.items?.some(
+            (item) =>
+              item.text?.trim() || item.translation?.trim() || item.error
+          )
         )
           throw new Error("图片识别返回空结果");
         if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
@@ -1804,7 +2203,7 @@ export default function FileTranslateView() {
                 ),
               ]
             : []),
-          ...(!activeLayoutApi
+          ...(!layoutApi && !includesLayout
             ? [
                 i18n(
                   "image_layout_unavailable",
@@ -1813,7 +2212,9 @@ export default function FileTranslateView() {
               ]
             : []),
           ...(recognized.inputAdjustments || []).map((item) => item.message),
-          ...(!items.some((item) => hasImagePolygon(item.poly))
+          ...(!items.some((item) =>
+            hasImagePolygon(item.regionPoly || item.poly)
+          )
             ? [
                 i18n(
                   "image_region_selection_unavailable",
@@ -1824,21 +2225,34 @@ export default function FileTranslateView() {
         ]);
 
         nextRows = items.map((item) => ({
-          source: item.text,
-          target: "",
+          source: item.text || "",
+          target: item.translation || "",
+          translationLanguage: item.translationLanguage,
+          translationFromImage: item.translationFromImage,
+          format: item.format || recognized.format,
+          id: item.id,
+          regionPoly: item.regionPoly,
+          error: item.error,
           enabled: true,
-          translated: false,
+          translated: hasReusableImageTranslation(item, taskScene.toLang),
           poly: item.poly,
           box: item.box,
           ...(item.type && { type: item.type }),
           ...(item.label && { label: item.label }),
         }));
+        if (
+          !nextRows.some((row) => row.source?.trim()) &&
+          nextRows.some((row) => row.target?.trim())
+        )
+          setResultViewMode("target");
         if (action === "all") {
           nextRows = nextRows.map((row) => {
-            const old = rows.find(
-              (previous) =>
-                previous.source === row.source &&
-                JSON.stringify(previous.poly) === JSON.stringify(row.poly)
+            const old = rows.find((previous) =>
+              row.id && previous.id
+                ? row.id === previous.id
+                : previous.source === row.source &&
+                  JSON.stringify(previous.regionPoly || previous.poly) ===
+                    JSON.stringify(row.regionPoly || row.poly)
             );
             return old ? { ...row, enabled: old.enabled } : row;
           });
@@ -1851,10 +2265,19 @@ export default function FileTranslateView() {
         currentStage = "translate";
         setImageStage("translate");
         nextRows = nextRows.map((row) =>
-          (ignoreCache || row.translationKey !== imageTranslationKey) &&
+          !row.translationFromImage &&
+          (ignoreCache || row.translationKey !== taskTranslationKey) &&
           row.enabled !== false &&
           row.source?.trim()
             ? { ...row, target: "", translated: false }
+            : row
+        );
+        nextRows = nextRows.map((row) =>
+          row.enabled !== false && !row.source?.trim() && !row.target?.trim()
+            ? {
+                ...row,
+                error: i18n("image_no_original_fallback", "没有原文，无法补译"),
+              }
             : row
         );
         setRows(nextRows);
@@ -1866,18 +2289,18 @@ export default function FileTranslateView() {
             ({ row }) =>
               row.enabled !== false &&
               row.source?.trim() &&
-              (!row.translated || ignoreCache)
+              (!row.translated || (ignoreCache && !row.translationFromImage))
           );
         setProgress([0, tasks.length]);
-        await runTranslationTasks(
+        await runBoundedTranslationTasks(
           tasks.map(({ row, index }) => async (signal) => {
             assertCurrent();
             let target;
             try {
               target = await translateFileText(
                 row.source,
-                scene,
-                setting,
+                taskScene,
+                taskSetting,
                 signal,
                 {
                   kind: "image",
@@ -1897,7 +2320,7 @@ export default function FileTranslateView() {
               ...row,
               target,
               translated: true,
-              translationKey: imageTranslationKey,
+              translationKey: taskTranslationKey,
               error: undefined,
             };
             setRows([...nextRows]);
@@ -1910,7 +2333,9 @@ export default function FileTranslateView() {
       if (action === "all" || action === "synthesize") {
         assertCurrent();
         const selected = nextRows.filter(
-          (row) => row.enabled !== false && row.source?.trim()
+          (row) =>
+            row.enabled !== false &&
+            (row.source?.trim() || row.target?.trim() || row.error)
         );
         if (hasCompleteCoordinates(selected, "source")) {
           currentStage = "synthesize";
@@ -1950,6 +2375,7 @@ export default function FileTranslateView() {
         setImageFailure({ stage: currentStage, message });
       }
     } finally {
+      if (preparingImage.current === abort) preparingImage.current = null;
       if (taskIdRef.current === currentTaskId) {
         setBusy(false);
         setImageStage("");
@@ -2051,150 +2477,112 @@ export default function FileTranslateView() {
   const run = async (scope = "paragraph") => {
     if (!connected || !file || busy) return;
     setInputNotices([]);
-    controller.current?.abort();
-    const abort = new AbortController();
-    controller.current = abort;
-    const currentTaskId = ++taskIdRef.current;
+    const task = startTextTranslationTask(taskIdRef, controller);
+    const nextRows = [];
+    let progressTimer;
+    let pendingProgress;
+    const report = (done, total, item) => {
+      if (!task.canUpdate()) return;
+      if (item) nextRows[item.index] = item;
+      pendingProgress = () => {
+        setProgress([done, total]);
+        setRows(nextRows.filter(Boolean));
+      };
+      if (!progressTimer) {
+        progressTimer = setTimeout(() => {
+          progressTimer = undefined;
+          if (task.isCurrent()) pendingProgress?.();
+          pendingProgress = undefined;
+        }, 60);
+      }
+    };
     setBusy(true);
     setError("");
     if (mode === "markdown") {
       setRows([]);
       setResultText("");
       setBilingualMd("");
+      setTranslatedHtml("");
+      setBilingualHtml("");
     } else {
       resetResults();
     }
     setProgress([0, 0]);
     try {
-      if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
+      if (!task.canUpdate()) return;
       const localContext = {
         kind: mode,
         cacheMode: ignoreCache ? "refresh" : undefined,
       };
+      if (largeText) {
+        setResultViewMode(scope === "paragraph" ? "bilingual" : "target");
+        await largeTextWorkspace.current?.translate(
+          task.signal,
+          (done, total) => {
+            if (!task.canUpdate()) return;
+            setProgress([done, total]);
+            setLargeTextReady(true);
+          },
+          ignoreCache
+        );
+        return;
+      }
+      if (mode !== "txt" && mode !== "markdown") return;
+      const markdown = mode === "markdown";
+      const entire = scope === "entire";
+      setIsEntireTranslated(entire);
+      if (entire || scope === "segmented") setResultViewMode("target");
 
-      if (scope === "entire" && (mode === "txt" || mode === "markdown")) {
-        setIsEntireTranslated(true);
-        setResultViewMode("target"); // 整篇翻译自动切换为译文视图
-        const content = sourceText || (await readTxtFile(file));
-        if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
+      const content = sourceText || (await readTxtFile(file));
+      if (!task.canUpdate()) return;
 
-        if (mode === "txt") {
-          const result = await translateEntireTxt(
+      const translateEntire = markdown
+        ? translateEntireMarkdown
+        : translateEntireTxt;
+      const translateParagraphs = markdown ? translateMarkdown : translateTxt;
+      const result = entire
+        ? await translateEntire(
             content,
             scene,
             setting,
-            abort.signal,
+            task.signal,
             localContext
-          );
-          if (abort.signal.aborted || taskIdRef.current !== currentTaskId)
-            return;
-          setRows([]);
-          setResultText(result.text);
-          setProgress([1, 1]);
-        } else {
-          const result = await translateEntireMarkdown(
+          )
+        : await translateParagraphs(
             content,
             scene,
             setting,
-            abort.signal,
+            task.signal,
+            report,
             localContext
           );
-          if (abort.signal.aborted || taskIdRef.current !== currentTaskId)
-            return;
-          setRows([]);
-          setResultText(result.translatedMd);
-          setBilingualMd("");
-          setTranslatedHtml(result.translatedHtml);
-          setBilingualHtml("");
-          setSourceHtml(result.sourceHtml);
-          setMdBlocks(result.blocks || []);
-          setProgress([1, 1]);
-        }
-      } else if (mode === "txt") {
-        setIsEntireTranslated(false);
-        const content = sourceText || (await readTxtFile(file));
-        if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
-        const nextRows = [];
-        const result = await translateTxt(
-          content,
-          scene,
-          setting,
-          abort.signal,
-          (done, total, item) => {
-            if (abort.signal.aborted || taskIdRef.current !== currentTaskId)
-              return;
-            setProgress([done, total]);
-            if (item) {
-              nextRows[item.index] = item;
-              setRows(nextRows.filter(Boolean));
-            }
-          },
-          localContext
-        );
-        if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
-        setRows(result.comparisons);
-        setResultText(result.text);
-      } else if (mode === "markdown") {
-        setIsEntireTranslated(false);
-        const content = sourceText || (await readTxtFile(file));
-        if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
-        const nextRows = [];
-        const result = await translateMarkdown(
-          content,
-          scene,
-          setting,
-          abort.signal,
-          (done, total, item, currentBlocks) => {
-            if (abort.signal.aborted || taskIdRef.current !== currentTaskId)
-              return;
-            setProgress([done, total]);
-            if (item) {
-              nextRows[item.index] = item;
-              setRows(nextRows.filter(Boolean));
-            }
-            if (currentBlocks) {
-              setMdBlocks([...currentBlocks]);
-              setTranslatedHtml(
-                renderMarkdownBlocksToHtml(currentBlocks, {
-                  mode: "target",
-                  textStyleClass,
-                })
-              );
-              setBilingualHtml(
-                renderMarkdownBlocksToHtml(currentBlocks, {
-                  mode: "bilingual",
-                  textStyleClass,
-                })
-              );
-            }
-          },
-          localContext
-        );
-        if (abort.signal.aborted || taskIdRef.current !== currentTaskId) return;
-        setRows(result.comparisons);
+      if (!task.canUpdate()) return;
+
+      setRows(entire ? [] : result.comparisons);
+      if (entire) setProgress([1, 1]);
+      if (markdown) {
         setResultText(result.translatedMd);
-        setBilingualMd(result.bilingualMd);
+        setBilingualMd(entire ? "" : result.bilingualMd);
         setTranslatedHtml(result.translatedHtml);
-        setBilingualHtml(result.bilingualHtml);
+        setBilingualHtml(entire ? "" : result.bilingualHtml);
         setSourceHtml(result.sourceHtml);
         setMdBlocks(result.blocks || []);
+      } else {
+        setResultText(result.text);
       }
     } catch (err) {
-      if (taskIdRef.current !== currentTaskId) return;
-      if (err?.name === "AbortError" || abort.signal.aborted) {
-        // 用户主动取消
-      } else {
+      if (task.canUpdate() && err?.name !== "AbortError") {
         setError(
           i18n("translate_failed", "翻译失败：") + (err?.message || String(err))
         );
       }
     } finally {
-      if (taskIdRef.current === currentTaskId) {
+      clearTimeout(progressTimer);
+      if (task.isCurrent()) {
+        if (task.signal.aborted) pendingProgress?.();
         setBusy(false);
       }
-      if (controller.current === abort) {
-        controller.current = null;
-      }
+      task.release();
     }
   };
 
@@ -2243,6 +2631,16 @@ export default function FileTranslateView() {
         }}
       />
 
+      {(mode === "image" || mode === "pdf") &&
+        isVlmRecognition &&
+        !context.features?.structuredImageResults && (
+          <Typography variant="caption" color="text.secondary">
+            {i18n(
+              "file_visual_upgrade_required",
+              "请升级扩展后使用结构化视觉解析"
+            )}
+          </Typography>
+        )}
       {(mode === "image" || mode === "pdf") && isVlmRecognition && (
         <Box sx={{ width: 170, flexShrink: 0 }}>
           <ScenePromptSelect
@@ -2250,6 +2648,9 @@ export default function FileTranslateView() {
             prompts={context.prompts}
             category={PROMPT_CATEGORY_VLM}
             recognitionApi={activeRecognitionApi}
+            structuredImageResults={
+              context.features?.structuredImageResults === true
+            }
             fullWidth
             size="small"
             variant="outlined"
@@ -2357,6 +2758,14 @@ export default function FileTranslateView() {
             options={layoutSelectOptions}
             onChange={handleLayoutServiceChange}
           />
+          {renderedImageRecognition.includesLayout && (
+            <FormHelperText>
+              {i18n(
+                "image_layout_included",
+                "所选识别服务已包含版面分析，整图识别将跳过独立版面服务。"
+              )}
+            </FormHelperText>
+          )}
         </Box>
       )}
 
@@ -2417,6 +2826,7 @@ export default function FileTranslateView() {
       {mode === "image" && (
         <>
           {selectedRecognitionFeature &&
+            !selectedRecognitionFeature.includesLayout &&
             !selectedRecognitionFeature.coordinates && (
               <Typography variant="caption" color="text.secondary">
                 {i18n(
@@ -2519,6 +2929,7 @@ export default function FileTranslateView() {
               }}
               onClick={() => {
                 setPasteError("");
+                setManualText("");
                 setPasteOpen(true);
               }}
             >
@@ -2749,7 +3160,7 @@ export default function FileTranslateView() {
                     disabled={!connected || !hasRecognitionService || busy}
                     onClick={() => runImageAction("recognize")}
                   >
-                    {activeLayoutApi
+                    {activeLayoutApi || renderedImageRecognition.includesLayout
                       ? i18n("image_layout_recognize", "布局与识别")
                       : i18n("image_recognize", "识别文本")}
                   </MenuItem>
@@ -3056,7 +3467,7 @@ export default function FileTranslateView() {
                   variant="outlined"
                   color="inherit"
                   size="small"
-                  disabled={!currentResultContent || busy}
+                  disabled={(!currentResultContent && !largeTextReady) || busy}
                   sx={{
                     height: 32,
                     borderRadius: "4px",
@@ -3083,7 +3494,9 @@ export default function FileTranslateView() {
                     size="small"
                     color="inherit"
                     onClick={(e) => setDownloadMenuAnchor(e.currentTarget)}
-                    disabled={!currentResultContent || busy}
+                    disabled={
+                      (!currentResultContent && !largeTextReady) || busy
+                    }
                     sx={{ px: 0.5, minWidth: 28, height: 32 }}
                     title={i18n("more_export_options", "更多导出选项")}
                   >
@@ -3124,7 +3537,7 @@ export default function FileTranslateView() {
                 disabled={
                   resultViewMode === "image"
                     ? !translatedImageBlob || busy
-                    : !currentResultContent || busy
+                    : (!currentResultContent && !largeTextReady) || busy
                 }
                 onClick={handleDownload}
                 sx={{
@@ -3154,7 +3567,7 @@ export default function FileTranslateView() {
         }
       />
 
-      {connected && (
+      {connected && context.features?.localAi !== false && (
         <LocalServiceNotice
           apis={(setting?.transApis || []).filter((api) =>
             [
@@ -3186,6 +3599,23 @@ export default function FileTranslateView() {
       )}
 
       {connectionNotice}
+      {epubPreparation && (
+        <ReaderAlert
+          severity="info"
+          sx={{ mx: 1.5, mt: 1.25 }}
+          action={
+            <Button
+              size="small"
+              onClick={() => epubPreparationAbort.current?.abort()}
+            >
+              {i18n("epub_skip_preparation", "跳过预处理")}
+            </Button>
+          }
+        >
+          {i18n("epub_preparing", "正在预处理 EPUB 正文…")}{" "}
+          {epubPreparation.join(" / ")}
+        </ReaderAlert>
+      )}
       {onlineImport && (
         <ReaderAlert
           severity={onlineImport.loading ? "info" : "error"}
@@ -3199,9 +3629,7 @@ export default function FileTranslateView() {
             ) : onlineImport.pastedText ? (
               <Button
                 size="small"
-                onClick={() =>
-                  selectFile(pastedTextFile(onlineImport.pastedText))
-                }
+                onClick={() => selectFile(textFile(onlineImport.pastedText))}
               >
                 {i18n("file_online_as_text", "按文本导入")}
               </Button>
@@ -3276,7 +3704,7 @@ export default function FileTranslateView() {
             <CloudUploadRoundedIcon
               sx={{
                 fontSize: 64,
-                color: isDragging ? "primary.main" : "text.secondary",
+                color: "primary.main",
                 transition: "color 0.2s, transform 0.2s",
                 transform: isDragging ? "scale(1.1)" : "none",
               }}
@@ -3291,13 +3719,27 @@ export default function FileTranslateView() {
               )}
             </Typography>
           </Box>
+        ) : largeText ? (
+          <LargeTextWorkspace
+            ref={largeTextWorkspace}
+            file={file}
+            markdown={mode === "markdown"}
+            scene={scene}
+            setting={setting}
+            onError={setError}
+            settingsKey={documentTranslationKey}
+            viewMode={resultViewMode}
+            onViewMode={setResultViewMode}
+            i18n={i18n}
+          />
         ) : mode === "epub" && epubBook ? (
           <EpubReaderView
             fullscreen={workspaceFullscreen}
             onFullscreenChange={setWorkspaceFullscreen}
             epubBook={epubBook}
+            loadChapter={loadEpubChapter}
             currentChapterIndex={currentChapterIndex}
-            onSelectChapter={(idx) => setCurrentChapterIndex(idx)}
+            onSelectChapter={setCurrentChapterIndex}
             epubViewMode={epubViewMode}
             onChangeViewMode={(m) => setEpubViewMode(m)}
             chapterStates={chapterStates}
@@ -3424,7 +3866,9 @@ export default function FileTranslateView() {
                     </Typography>
 
                     {mode === "image" &&
-                      rows.some((row) => hasImagePolygon(row.poly)) && (
+                      rows.some((row) =>
+                        hasImagePolygon(row.regionPoly || row.poly)
+                      ) && (
                         <FormControlLabel
                           sx={{ m: 0, whiteSpace: "nowrap" }}
                           label={
@@ -3763,6 +4207,7 @@ export default function FileTranslateView() {
                       {mode === "image" && (
                         <ToggleButton
                           value="source"
+                          disabled={!hasImageOriginal}
                           sx={{ px: 1.25, py: 0.25, fontSize: 12 }}
                         >
                           {i18n("view_source_only", "原文")}
@@ -3808,6 +4253,7 @@ export default function FileTranslateView() {
                       ) : (
                         <ToggleButton
                           value="bilingual"
+                          disabled={mode === "image" && !hasImageOriginal}
                           sx={{
                             px: 1.25,
                             py: 0.25,
@@ -4126,7 +4572,11 @@ export default function FileTranslateView() {
                                     wordBreak: "break-word",
                                   }}
                                 >
-                                  {row.source}
+                                  {row.source ||
+                                    i18n(
+                                      "image_original_unavailable",
+                                      "未返回原文"
+                                    )}
                                 </Typography>
                               )}
                               <Typography
@@ -4271,6 +4721,11 @@ export default function FileTranslateView() {
             autoFocus
             aria-label={i18n("file_paste_area", "粘贴区域")}
             onPaste={handlePaste}
+            value={manualText}
+            onChange={(event) => {
+              setManualText(event.target.value);
+              setPasteError("");
+            }}
             sx={{
               width: "100%",
               minHeight: 120,
@@ -4289,6 +4744,22 @@ export default function FileTranslateView() {
         <DialogActions>
           <Button onClick={() => setPasteOpen(false)}>
             {i18n("cancel", "取消")}
+          </Button>
+          <Button
+            variant="contained"
+            disabled={!manualText.trim()}
+            onClick={() => {
+              setPasteOpen(false);
+              // 手输内容按原文导入，保留空白和换行，不解析为下载链接。
+              selectFile(
+                textFile(
+                  manualText,
+                  i18n("file_manual_text_name", "输入文本.txt")
+                )
+              );
+            }}
+          >
+            {i18n("file_import_text", "导入文本")}
           </Button>
         </DialogActions>
       </Dialog>
@@ -4341,10 +4812,15 @@ export default function FileTranslateView() {
         </DialogTitle>
         <DialogContent>
           <DialogContentText sx={{ fontSize: 14 }}>
-            {i18n(
-              "confirm_entire_translate_tip",
-              "当前文档超过 10,000 字符。整篇翻译将一次性提交完整原文至翻译接口，可能会消耗较多 Token，且若超出接口上下文限制可能会导致内容被截断。是否继续？"
-            )}
+            {confirmSegmented
+              ? i18n(
+                  "confirm_segmented_entire_translate_tip",
+                  "此文档将按内容结构分段翻译，并合并为一份完整结果。是否继续？"
+                )
+              : i18n(
+                  "confirm_entire_translate_tip",
+                  "当前文档超过 10,000 字符。整篇翻译将一次性提交完整原文至翻译接口，可能会消耗较多 Token，且若超出接口上下文限制可能会导致内容被截断。是否继续？"
+                )}
           </DialogContentText>
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>
@@ -4358,7 +4834,7 @@ export default function FileTranslateView() {
           <Button
             onClick={() => {
               setConfirmDialogOpen(false);
-              run("entire");
+              run(confirmSegmented && !largeText ? "segmented" : "entire");
             }}
             variant="contained"
             color="primary"

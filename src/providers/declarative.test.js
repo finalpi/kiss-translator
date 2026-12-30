@@ -1,5 +1,4 @@
-import { zipSync } from "fflate";
-import { readProviderPackage } from "./package";
+import { parseProviderJson } from "./package";
 import { runDeclarative } from "./declarative";
 import { createServiceInstance, projectInstanceConfig } from "./instances";
 import { createProviderRegistry } from "./registry";
@@ -89,14 +88,13 @@ function fixture() {
 }
 
 function packageBytes({ rules, manifest }) {
-  return zipSync({
-    "manifest.json": new TextEncoder().encode(JSON.stringify(manifest)),
-    "service.json": new TextEncoder().encode(JSON.stringify(rules)),
-  });
+  const cloned = JSON.parse(JSON.stringify(manifest));
+  cloned.services[0].implementation = { kind: "declarative", rules };
+  return new TextEncoder().encode(JSON.stringify(cloned));
 }
 
 function execution(f = fixture()) {
-  const pack = readProviderPackage(packageBytes(f));
+  const pack = parseProviderJson(packageBytes(f));
   const instance = createServiceInstance(
     pack.manifest,
     "text",
@@ -274,7 +272,7 @@ test.each([
 ])("rejects %s at installation and snapshot execution", async (_, mutate) => {
   const f = fixture();
   mutate(f);
-  expect(() => readProviderPackage(packageBytes(f))).toThrow(
+  expect(() => parseProviderJson(packageBytes(f))).toThrow(
     expect.objectContaining({ code: "INVALID_MANIFEST" })
   );
   const { ctx } = execution();
@@ -567,4 +565,82 @@ test("dictionary rejects an empty completion", async () => {
       ctx
     )
   ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+});
+
+test("openai-audio-transcriptions-json allows 9 MiB audio up to 16 MiB and forwards context as prompt", async () => {
+  const { instance, ctx } = execution();
+  const provider = {
+    ...instance.provider,
+    capabilities: {
+      transcribe: {
+        handler: "transcribe",
+        inputModalities: ["audio"],
+        outputModes: ["complete"],
+      },
+    },
+    rules: {
+      format: "protocol",
+      handlers: {
+        transcribe: {
+          task: "transcribe",
+          protocol: "openai-audio-transcriptions-json",
+          request: {
+            baseUrl: "https://example.invalid/v1",
+            model: "qwen3-asr",
+            auth: { type: "bearer", secret: { $secret: "apiKey" } },
+          },
+        },
+      },
+    },
+  };
+  const nineMiB = new Uint8Array(9 * 1024 * 1024);
+  const audio9MiB = ctx.assets.put({
+    type: "audio/mp4",
+    size: nineMiB.byteLength,
+    arrayBuffer: async () => nineMiB.buffer,
+  });
+  ctx.http.request.mockResolvedValueOnce({
+    status: 200,
+    body: JSON.stringify({ text: "ok" }),
+  });
+  await expect(
+    runDeclarative(
+      provider,
+      "transcribe",
+      { audio: audio9MiB, context: "  Title: Demo\nTerms: Kiss  " },
+      ctx
+    )
+  ).resolves.toMatchObject({ text: "ok" });
+  expect(ctx.http.request.mock.calls[0][0].body.prompt).toBe(
+    "Title: Demo\nTerms: Kiss"
+  );
+
+  // 空白 context 不应发送空的 prompt 字段。
+  const smallAudio = ctx.assets.put({
+    type: "audio/mp4",
+    size: 4,
+    arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+  });
+  ctx.http.request.mockResolvedValueOnce({
+    status: 200,
+    body: JSON.stringify({ text: "ok-blank" }),
+  });
+  await runDeclarative(
+    provider,
+    "transcribe",
+    { audio: smallAudio, context: "   " },
+    ctx
+  );
+  expect(ctx.http.request.mock.calls[1][0].body).not.toHaveProperty("prompt");
+
+  const oversized = ctx.assets.put({
+    type: "audio/mp4",
+    size: 16 * 1024 * 1024 + 1,
+  });
+  await expect(
+    runDeclarative(provider, "transcribe", { audio: oversized }, ctx)
+  ).rejects.toMatchObject({
+    code: "RESOURCE_BUDGET_EXCEEDED",
+    message: "Asset exceeds 16 MiB.",
+  });
 });

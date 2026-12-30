@@ -3,73 +3,134 @@ import { createRoot } from "react-dom/client";
 import { useAudio } from "./Audio";
 import { fetchData } from "../libs/fetch";
 
-jest.mock("../libs/fetch", () => ({ fetchData: jest.fn() }));
-jest.mock("../libs/log", () => ({ logger: { info: jest.fn() } }));
+jest.mock("../libs/fetch", () => ({
+  fetchData: jest.fn(),
+}));
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-describe("audio replay", () => {
-  let root, state, audio, originalAudio;
-  function Probe() {
-    state = useAudio("https://example.com/word.mp3");
-    return null;
-  }
-  beforeEach(async () => {
-    originalAudio = globalThis.Audio;
-    globalThis.Audio = jest.fn(() => {
-      audio = new EventTarget();
-      audio.currentTime = 0;
-      audio.play = jest.fn(() => {
-        audio.dispatchEvent(new Event("play"));
-        return Promise.resolve();
-      });
-      audio.pause = jest.fn();
-      audio.removeAttribute = jest.fn();
-      return audio;
-    });
-    fetchData.mockResolvedValue("data:audio/mp3;base64,test");
-    root = createRoot(document.createElement("div"));
-    await act(async () => root.render(<Probe />));
-    act(() => audio.dispatchEvent(new Event("canplaythrough")));
-  });
+function createMockAudioContext() {
+  const nodes = [];
+  const ctx = {
+    state: "running",
+    currentTime: 0,
+    destination: {},
+    resume: jest.fn(async () => {}),
+    close: jest.fn(async () => {
+      ctx.state = "closed";
+    }),
+    decodeAudioData: jest.fn(async () => ({ duration: 4 })),
+    createBufferSource: jest.fn(() => {
+      const node = {
+        buffer: null,
+        onended: null,
+        connect: jest.fn(),
+        disconnect: jest.fn(),
+        start: jest.fn(),
+        stop: jest.fn(() => {
+          node.onended?.();
+        }),
+      };
+      nodes.push(node);
+      return node;
+    }),
+    nodes,
+  };
+  return ctx;
+}
+
+describe("useAudio", () => {
+  const originalAudioContext = globalThis.AudioContext;
+
   afterEach(() => {
-    act(() => root.unmount());
-    globalThis.Audio = originalAudio;
+    globalThis.AudioContext = originalAudioContext;
+    document.body.innerHTML = "";
   });
 
-  test("restarts while playing and after ending without pausing or fetching again", async () => {
-    await act(async () => state.onPlay());
-    expect(state.playing).toBe(true);
-    audio.currentTime = 1.5;
-    await act(async () => state.onPlay());
-    expect(audio.currentTime).toBe(0);
-    expect(state.playing).toBe(true);
-    audio.currentTime = 2;
-    act(() => audio.dispatchEvent(new Event("ended")));
-    expect(state.playing).toBe(false);
-    await act(async () => state.onPlay());
-    expect(audio.currentTime).toBe(0);
-    expect(audio.play).toHaveBeenCalledTimes(3);
-    expect(audio.pause).not.toHaveBeenCalled();
-    expect(fetchData).toHaveBeenCalledTimes(1);
-  });
+  test("fetches data URL, lazily creates AudioContext on play, supports pause and cleanup", async () => {
+    const mockCtx = createMockAudioContext();
+    const audioCtxCtor = jest.fn(() => mockCtx);
+    globalThis.AudioContext = audioCtxCtor;
+    fetchData.mockResolvedValue(`data:audio/mpeg;base64,${btoa("AUDIO")}`);
 
-  test("an earlier play rejection cannot clear a newer playback state", async () => {
-    let reject;
-    audio.play.mockImplementationOnce(
-      () =>
-        new Promise((resolve, fail) => {
-          reject = fail;
-        })
-    );
-    let pending;
-    act(() => {
-      pending = state.onPlay();
-    });
-    await act(async () => state.onPlay());
+    let latestState;
+    function Harness({ src }) {
+      latestState = useAudio(src);
+      return null;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
     await act(async () => {
-      reject(new Error("interrupted"));
-      await pending;
+      root.render(<Harness src="https://example.com/word.mp3" />);
     });
-    expect(state.playing).toBe(true);
+
+    expect(fetchData).toHaveBeenCalledWith(
+      "https://example.com/word.mp3",
+      {},
+      { expect: "audio" }
+    );
+    expect(latestState.ready).toBe(true);
+    expect(latestState.playing).toBe(false);
+    expect(latestState.error).toBeNull();
+    // 挂载加载阶段不得提前创建 AudioContext，避免触发自动播放告警
+    expect(audioCtxCtor).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await latestState.onPlay();
+    });
+    expect(audioCtxCtor).toHaveBeenCalledTimes(1);
+    expect(latestState.playing).toBe(true);
+    expect(mockCtx.nodes).toHaveLength(1);
+
+    act(() => {
+      mockCtx.currentTime = 1.2;
+      latestState.onPause();
+    });
+    expect(latestState.playing).toBe(false);
+
+    await act(async () => {
+      await latestState.onPlay();
+    });
+    expect(latestState.playing).toBe(true);
+    expect(mockCtx.nodes[1].start).toHaveBeenCalledWith(0, 1.2);
+
+    act(() => {
+      mockCtx.nodes[1].onended();
+    });
+    expect(latestState.playing).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(mockCtx.close).toHaveBeenCalledTimes(1);
+  });
+
+  test("sets error state when fetching audio fails", async () => {
+    fetchData.mockRejectedValue(new Error("Network error"));
+
+    let latestState;
+    function Harness({ src }) {
+      latestState = useAudio(src);
+      return null;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<Harness src="https://example.com/fail.mp3" />);
+    });
+
+    expect(latestState.ready).toBe(false);
+    expect(latestState.error).toBeInstanceOf(Error);
+    expect(latestState.error.message).toBe("Network error");
+
+    act(() => {
+      root.unmount();
+    });
   });
 });

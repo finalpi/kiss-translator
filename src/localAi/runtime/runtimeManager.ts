@@ -1,5 +1,5 @@
 import { PaddleOCR, type OcrResult } from "@paddleocr/paddleocr-js";
-import { LocalModelManager } from "../core/modelManager";
+import { LocalModelManager } from "../core/localModelManager";
 import { captureDiagnostic, diagnosticDetail } from "../../libs/diagnostics/transport";
 import { summary, preview } from "../../libs/diagnostics/privacy";
 import { CATALOG, OCR_GROUPS, getCatalogModel } from "../core/catalog";
@@ -10,6 +10,7 @@ import {
   saveSettings,
 } from "../core/settings";
 import { resolveModelTarget } from "../core/modelTarget";
+import { detectDevice } from "../core/deviceManager";
 import { InferenceCache, inferenceCacheKey, INFERENCE_CACHE_VERSION } from "../core/inferenceCache";
 import { DEFAULT_SETTINGS, INPUT_LIMIT_KEYS, type InputAdjustment, type Settings } from "../core/types";
 import { checkInputCancelled, cropAudio, cropTtsText, prepareImage } from "../core/inputLimits";
@@ -384,12 +385,13 @@ export class RuntimeManager {
       this.assertSessionVersion(service, req.options?.sessionVersion);
     if (target) {
       await this.modelManager.init();
-      if (
-        target.installedIds.some(
-          (id) => this.modelManager.get(id)?.state !== "installed"
-        )
-      ) {
-        throw new Error("MODEL_NOT_INSTALLED: 指定模型未安装");
+      const missing = target.installedIds.filter(
+        (id) => this.modelManager.get(id)?.state !== "installed"
+      );
+      if (missing.length) {
+        throw new Error(
+          `MODEL_NOT_INSTALLED: 模型未安装或下载不完整：${missing.map((id) => getCatalogModel(id)?.name || id).join("、")}。请先在本地 AI 模型中心完成安装。`
+        );
       }
     }
     if (this.cancelledRequests.has(req.id))
@@ -940,44 +942,23 @@ export class RuntimeManager {
     const model = getCatalogModel(modelRef);
     if (
       !model ||
-      model.task !== (service === "vlm" ? "ocr-vlm" : "llm") ||
-      this.modelManager.get(modelRef)?.state !== "installed"
+      model.task !== (service === "vlm" ? "ocr-vlm" : "llm")
     ) {
-      throw new Error("MODEL_NOT_INSTALLED: 本地大模型未安装");
+      throw new Error(`INVALID_MODEL: 模型不存在或与服务不兼容：${modelRef}`);
     }
-    const file = model.files[0];
-    if (!file) throw new Error("MODEL_LOAD_FAILED: 模型文件缺失");
-
+    if (this.modelManager.get(modelRef)?.state !== "installed") {
+      throw new Error(
+        `MODEL_NOT_INSTALLED: 模型未安装或下载不完整：${model.name || modelRef}。请先在本地 AI 模型中心完成安装。`
+      );
+    }
     const current = this.sessions.get(service);
     if (
       current?.modelId !== model.dir ||
       current.state === "unloaded" ||
       !this.languageModels[service].llmWorker
     ) {
-      const device =
-        model.backend.includes("webgpu") &&
-        (navigator as Navigator & { gpu?: unknown }).gpu
-          ? "webgpu"
-          : "wasm";
-      const spec: LlmLoadSpec | LlmOnnxLoadSpec =
-        model.runtime === "wllama"
-          ? {
-              runtime: "wllama",
-              dir: model.dir,
-              file: file.path,
-              device,
-              nCtx: 2048,
-            }
-          : {
-              runtime: "onnx",
-              source: model.source,
-              dir: model.dir,
-              device,
-              dtype:
-                model.files
-                  .find((item) => item.path.endsWith(".onnx"))
-                  ?.path.match(/model_(.+)\.onnx$/)?.[1] ?? "q4f16",
-            };
+      // 自动加载沿用相同的清单解析，确保只加载该模型支持的后端和外部权重。
+      const { spec } = resolveModelTarget(service, { modelRef });
       const loadId = `${parentReqId}-load`;
       this.childRequests.set(parentReqId, loadId);
       try {
@@ -1876,6 +1857,16 @@ export class RuntimeManager {
     if (req.method === "load") {
       const spec = req.payload as LlmLoadSpec | LlmOnnxLoadSpec;
       const modelId = spec.dir;
+      const model = CATALOG.find((item) => item.dir === modelId);
+      if (
+        model?.backend.length === 1 &&
+        model.backend[0] === "webgpu" &&
+        (spec.device !== "webgpu" || !(await detectDevice()).webgpu)
+      ) {
+        throw new Error(
+          "INVALID_MODEL: 该模型需要可用的 WebGPU。CPU 推理可选择 GGUF 模型。"
+        );
+      }
       const session = this.beginLoadSession(service, modelId);
       // 若有正在执行的生成任务，通过调度器取消它，由现有 onCancel 先发 stop 并等待 Worker 返回 done（超宽限期则 terminate）；
       // 绝不直接拒绝 llmChatWaiter 提前推进队列，确保旧任务真正停止并释放调度槽位后才开始新模型加载。

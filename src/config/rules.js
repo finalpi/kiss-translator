@@ -46,21 +46,26 @@ export const OPT_SPLIT_PARAGRAPH_ALL = [
 // --- 生词本生词高亮高频词的高亮策略 ---
 export const OPT_HIGHLIGHT_WORDS_DISABLE = "highlight_disable"; // 不对生词进行高亮
 export const OPT_HIGHLIGHT_WORDS_BEFORETRANS = "highlight_beforetrans"; // 在翻译前（即原文中）高亮生词
-export const OPT_HIGHLIGHT_WORDS_AFTERTRANS = "highlight_aftertrans"; // 在翻译后（即译文中）高亮生词
+export const OPT_HIGHLIGHT_WORDS_AFTERTRANS = "highlight_aftertrans"; // 译文生成后高亮原文生词
+export const OPT_HIGHLIGHT_WORDS_BOTH = "highlight_both"; // 原文与译文均高亮生词
 export const OPT_HIGHLIGHT_WORDS_ALL = [
   OPT_HIGHLIGHT_WORDS_DISABLE,
   OPT_HIGHLIGHT_WORDS_BEFORETRANS,
   OPT_HIGHLIGHT_WORDS_AFTERTRANS,
+  OPT_HIGHLIGHT_WORDS_BOTH,
 ];
 
 // 默认的待翻译元素选择器：包含主要的标题、列表、段落及引用块
 export const DEFAULT_SELECTOR =
   "h1, h2, h3, h4, h5, h6, li, p, dd, blockquote, figcaption, label, legend";
 // 可由站点规则增删的默认忽略项；插件自身界面与非正文内容另行固定排除。
+// [translate='no'] 排除 <html>/<body>：站点常在根节点写死该属性，
+// 若命中根节点，body 的 closest() 判定会让整页扫描直接返回。
 export const DEFAULT_IGNORE_SELECTOR =
-  "button, footer, pre, mark, nav, svg, img[src*='.svg'], address, select, option, .notranslate, [translate='no'], .MathJax_Display";
+  "button, footer, pre, mark, nav, svg, img[src*='.svg'], address, select, option, .notranslate, [translate='no']:not(html):not(body), .MathJax_Display, .katex-display, mjx-container[display='true']";
 // 默认保留原样、不破坏内部结构的特殊行内元素选择器（如行内代码、公式等）
-export const DEFAULT_KEEP_SELECTOR = `code, cite, math, .math, a:has(code), .MathJax`;
+// 不使用 a:has(code)，避免把包含行内 code 的整条链接标题（如 GitHub Issue 列表）整段跳过翻译
+export const DEFAULT_KEEP_SELECTOR = `code, cite, math, .math, .MathJax, .katex, mjx-container`;
 // 默认网页图片识别选择器与排除选择器
 export const DEFAULT_IMAGE_SELECTOR = "img";
 export const DEFAULT_IMAGE_IGNORE_SELECTOR =
@@ -205,12 +210,13 @@ const RULES_MAP = {
     autoScan: `false`,
   },
   "://twitter.com/, https://x.com/": {
-    selector: `[data-testid='tweetText'], [data-testid='twitter-article-title'], [data-testid='UserDescription'], .public-DraftStyleDefault-block, span.text-body, div.css-175oi2r.r-3pj75a div.css-175oi2r>span, div.css-175oi2r.r-3pj75a li>span, div.r-1s2bzr4>div.r-16dba41, div.r-16y2uox>div.r-1jeg54m`,
-    keepSelector: `img, svg, a, span:has(a), div:has(a)`,
-    ignoreSelector: `[data-testid='videoPlayer'], [data-testid^='tweetTextarea']`,
+    selector: `[data-testid='tweetText'], [data-testid='twitter-article-title'], [data-testid='UserDescription'], .text-body[dir='auto']:not(.block), .text-lead, .text-subtext1, .font-article`,
+    keepSelector: `img, svg, a, span:has(> a)`,
+    // ignoreSelector: `[data-testid='videoPlayer'], [data-testid^='tweetTextarea']`,
+    // blockSelector: `div.contents:has(article)`,
     autoScan: `false`,
-    selectStyle: `-webkit-line-clamp: unset; max-height: none; height: auto;`,
-    injectCss: `[data-testid='tweetPhoto'] img, [data-testid='card.layoutLarge.media'] img { opacity: 1 !important; }`,
+    // selectStyle: `-webkit-line-clamp: unset; max-height: none; height: auto;`,
+    injectCss: `[data-testid='tweetPhoto'] img, [data-testid='card.layoutLarge.media'] img { --kt-image-hover: 1; }`,
   },
   "://www.youtube.com/live_chat": {
     rootsSelector: `div#items`,

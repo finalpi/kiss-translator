@@ -22,6 +22,7 @@ import {
   useState,
 } from "react";
 import { isGm, isExt } from "../../libs/client";
+import { isLocalAiClient } from "../../config/client";
 import Diagnostics from "./Diagnostics";
 import { STOKEY_SETTING } from "../../config";
 import { AlertProvider } from "../../hooks/Alert";
@@ -47,7 +48,7 @@ import InteractionLock from "./InteractionLock";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Typography from "@mui/material/Typography";
-import OpenInNewRoundedIcon from "@mui/icons-material/OpenInNewRounded";
+import { OpenInNewRoundedIcon } from "../../components/icons";
 import { openFileTranslatePage } from "../../libs/navigation";
 import { isAutoTranslateClipboardSupported } from "../../libs/client";
 import {
@@ -75,7 +76,10 @@ function LoadingProviderPlugins() {
   const i18n = useI18n();
   return <div>{i18n("provider_plugins_loading")}</div>;
 }
-const LocalAi = lazy(() => import("./LocalAi"));
+const LocalAi =
+  process.env.REACT_APP_LITE !== "true"
+    ? lazy(() => import("./LocalAi"))
+    : null;
 
 function FileTranslateRedirect() {
   const i18n = useI18n();
@@ -119,7 +123,10 @@ function SyncBackdrop({ open }) {
   );
 }
 
-const OptionsSyncContext = createContext(OPTIONS_SYNC_KEYS);
+const OptionsSyncContext = createContext([]);
+
+/** 读取 Options 启动同步尚未完成的存储键；独立渲染时默认为空数组。 */
+export const useOptionsSyncPending = () => useContext(OptionsSyncContext);
 
 function OptionsContent({ children }) {
   const pendingKeys = useContext(OptionsSyncContext);
@@ -180,13 +187,11 @@ function OptionsRouter({ pendingKeys }) {
               </Suspense>
             }
           />
-          {isAutoTranslateClipboardSupported && (
+          {isLocalAiClient() && (
             <Route
               path="local-ai"
               element={
-                <Suspense fallback={null}>
-                  <LocalAi />
-                </Suspense>
+                <Suspense fallback={null}>{LocalAi && <LocalAi />}</Suspense>
               }
             />
           )}
@@ -250,7 +255,7 @@ export default function Options() {
         <Divider>
           <Link
             href={process.env.REACT_APP_SITEURL}
-          >{`KISS Translator v${process.env.REACT_APP_VERSION}`}</Link>
+          >{`KISS Translator${process.env.REACT_APP_LITE === "true" ? " Lite" : ""} v${process.env.REACT_APP_VERSION}`}</Link>
         </Divider>
         <Alert severity="error">{error}</Alert>
         {isGm && (

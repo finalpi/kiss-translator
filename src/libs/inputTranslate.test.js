@@ -48,6 +48,7 @@ jest.mock("./log", () =>
 );
 
 const { InputTranslator } = require("./inputTranslate");
+const mobile = require("./mobile");
 const { stepShortcutRegister } = require("./shortcut");
 const { resolveApiPromptSettings } = require("../config/prompt");
 const { apiTranslate } = require("../apis");
@@ -105,6 +106,7 @@ describe("InputTranslator input button", () => {
   });
 
   beforeEach(() => {
+    mobile.isMobile = false;
     document.body.innerHTML = "";
     mockUnregisterShortcut.mockClear();
     stepShortcutRegister.mockReturnValue(mockUnregisterShortcut);
@@ -121,6 +123,7 @@ describe("InputTranslator input button", () => {
 
   afterEach(() => {
     translator.disable();
+    mobile.isMobile = false;
     document.body.innerHTML = "";
   });
 
@@ -146,6 +149,48 @@ describe("InputTranslator input button", () => {
 
     expect(getFloatButton(target)).toBeTruthy();
     expect(getFloatButton(target).hasAttribute("data-kiss-ui")).toBe(true);
+  });
+
+  test.each([false, true])(
+    "excludes own UI across shadow roots (nested: %s)",
+    async (nested) => {
+      const pageInput = document.createElement("input");
+      focusTarget(translator, pageInput);
+      const button = getFloatButton(pageInput);
+      const host = document.createElement("div");
+      host.setAttribute("data-kiss-ui", "");
+      document.body.appendChild(host);
+      let root = host.attachShadow({ mode: "open" });
+      if (nested) {
+        const innerHost = document.createElement("div");
+        root.appendChild(innerHost);
+        root = innerHost.attachShadow({ mode: "open" });
+      }
+      const ownInput = document.createElement("textarea");
+      ownInput.value = "Do not translate extension UI";
+      root.appendChild(ownInput);
+      ownInput.focus();
+      translator.handleFocusIn();
+      expect(button.style.display).toBe("none");
+      apiTranslate.mockClear();
+      await translator.handleTranslate();
+      expect(apiTranslate).not.toHaveBeenCalled();
+      expect(ownInput.value).toBe("Do not translate extension UI");
+      translator.enable();
+      expect(button.style.display).toBe("none");
+    }
+  );
+
+  test("allows inputs inside third-party shadow roots", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = host.attachShadow({ mode: "open" });
+    const target = document.createElement("textarea");
+    root.appendChild(target);
+    target.getBoundingClientRect = jest.fn(() => makeRect());
+    target.focus();
+    translator.handleFocusIn();
+    expect(getFloatButton(host)).toBeTruthy();
   });
 
   test.each([
@@ -231,6 +276,63 @@ describe("InputTranslator input button", () => {
 
     expect(getFloatButton(target)).toBeUndefined();
     expect(mockUnregisterShortcut).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not show mobile-only dot on desktop even when maxTouchPoints > 0", () => {
+    const originalTouchPoints = Object.getOwnPropertyDescriptor(
+      navigator,
+      "maxTouchPoints"
+    );
+    Object.defineProperty(navigator, "maxTouchPoints", {
+      configurable: true,
+      value: 5,
+    });
+
+    try {
+      translator.disable();
+      translator = new InputTranslator({
+        inputRule: {
+          transOpen: true,
+          showDot: "mobile",
+        },
+      });
+
+      const target = document.createElement("input");
+      focusTarget(translator, target);
+
+      expect(getFloatButton(target)).toBeUndefined();
+    } finally {
+      if (originalTouchPoints) {
+        Object.defineProperty(navigator, "maxTouchPoints", originalTouchPoints);
+      } else {
+        delete navigator.maxTouchPoints;
+      }
+    }
+  });
+
+  test("shows mobile-only dot with mobile sizing and positioning when isMobile is true", () => {
+    translator.disable();
+    mobile.isMobile = true;
+    translator = new InputTranslator({
+      inputRule: {
+        transOpen: true,
+        showDot: "mobile",
+      },
+    });
+
+    const target = document.createElement("input");
+    focusTarget(
+      translator,
+      target,
+      makeRect({ top: 100, right: 200, height: 30 })
+    );
+
+    const button = getFloatButton(target);
+    expect(button).toBeTruthy();
+    expect(button.style.width).toBe("36px");
+    expect(button.style.height).toBe("36px");
+    expect(button.style.top).toBe("62px");
+    expect(button.style.left).toBe("159px");
   });
 
   test("requests editable content as plain text", async () => {

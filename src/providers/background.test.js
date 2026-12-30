@@ -46,7 +46,7 @@ function setup() {
     transApis: ["one", "two"].map((apiSlug) => ({
       apiSlug,
       apiType: "Plugin",
-      provider: { implementation: { kind: "script" } },
+      provider: { implementation: { kind: "declarative" } },
     })),
   });
   installProviderRelay();
@@ -323,4 +323,26 @@ test("legacy grant removals do not cancel active services", async () => {
   pages.forEach((page) => expect(page.disconnect).not.toHaveBeenCalled());
   relay.change({ [STOKEY_SETTING]: { newValue: { transApis: [] } } }, "local");
   pages.forEach((page) => expect(page.disconnect).toHaveBeenCalledTimes(1));
+});
+
+test("relay forwards integer error status from snapshot failures", async () => {
+  const relay = setup();
+  const page = client();
+  getSettingWithDefault.mockRejectedValueOnce(
+    Object.assign(new Error("Forbidden"), {
+      code: "HTTP_ERROR",
+      status: 403,
+    })
+  );
+  relay.connect(page);
+  page.onMessage.emit({ type: "start", serviceId: "one" });
+  await flush();
+  expect(page.postMessage).toHaveBeenLastCalledWith({
+    type: "error",
+    error: {
+      code: "HTTP_ERROR",
+      message: "Forbidden",
+      status: 403,
+    },
+  });
 });

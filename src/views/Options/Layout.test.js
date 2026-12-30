@@ -1,5 +1,6 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { SDK_VERSION } from "../../providers/sdk/version";
 import Layout, {
   fetchLatestVersion,
   isWideOptionsPage,
@@ -13,11 +14,13 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let mockPathname = "/";
 let mockCheckUpdate = true;
 let mockIsGm = false;
+const mockNavigate = jest.fn();
 
 beforeEach(() => {
   mockPathname = "/";
   mockCheckUpdate = true;
   mockIsGm = false;
+  mockNavigate.mockClear();
 });
 
 test("uses the wide content rail for dense workspace pages", () => {
@@ -35,12 +38,76 @@ test("uses full-width rail for file translation page", () => {
   expect(isFullWidthOptionsPage("/apis")).toBe(false);
 });
 
+test("blocks selection from the page margins without blocking blur or content selection", () => {
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const selection = document.getSelection();
+  const isPrevented = (target, type) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    act(() => root.render(<Layout />));
+    const main = container.querySelector("main");
+    const heading = main.querySelector("h1");
+    expect(isPrevented(heading, "selectstart")).toBe(false);
+    selection.selectAllChildren(heading);
+    expect(selection.toString()).toBe(heading.textContent);
+
+    expect(isPrevented(main, "mousedown")).toBe(false);
+    expect(isPrevented(main, "selectstart")).toBe(true);
+    expect(selection.rangeCount).toBe(0);
+  } finally {
+    selection.removeAllRanges();
+    act(() => root.unmount());
+    container.remove();
+  }
+});
+
+test("shows the current plugin API next to the plugin page description", () => {
+  mockPathname = "/plugins";
+  const container = document.createElement("div");
+  const root = createRoot(container);
+
+  act(() => root.render(<Layout />));
+
+  expect(container.textContent).toContain(
+    `provider_plugins_description · provider_plugins_current_api ${SDK_VERSION}`
+  );
+
+  act(() => root.unmount());
+});
+
+test("Lite redirects the old Local AI route and displays the availability dialog", () => {
+  const previousLite = process.env.REACT_APP_LITE;
+  process.env.REACT_APP_LITE = "true";
+  mockPathname = "/local-ai";
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    act(() => root.render(<Layout />));
+    expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true });
+    mockPathname = "/";
+    act(() => root.render(<Layout />));
+    const dialog = document.getElementById("lite-local-ai-message");
+    expect(dialog.closest('[role="dialog"]')).not.toBeNull();
+    expect(dialog.textContent).toBe("lite_local_ai_unavailable");
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    if (previousLite === undefined) delete process.env.REACT_APP_LITE;
+    else process.env.REACT_APP_LITE = previousLite;
+  }
+});
+
 jest.mock("react-router-dom", () => ({
   Outlet: () => {
     const React = require("react");
     return React.createElement("a", { href: "#content" }, "content");
   },
   useLocation: () => ({ pathname: mockPathname }),
+  useNavigate: () => mockNavigate,
 }));
 jest.mock("../../hooks/I18n", () => ({ useI18n: () => (key) => key }));
 jest.mock("../../libs/client", () => ({

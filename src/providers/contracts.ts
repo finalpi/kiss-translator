@@ -1,4 +1,7 @@
-/** Plugin API 1 task contracts. Provider definitions and user instances are separate. */
+import type { PROVIDER_CAPABILITIES } from "./capabilities";
+import type { SUPPORTED_SDK_VERSIONS } from "./sdk/version";
+
+/** Plugin API task contracts. Provider definitions and user instances are separate. */
 import type {
   DecisionState,
   ChoiceQuestion,
@@ -36,21 +39,7 @@ export interface ResponseAudio {
   sampleRate: number;
   channels: number;
 }
-export type Capability =
-  | "translate"
-  | "chat"
-  | "summarize"
-  | "detectLanguage"
-  | "dictionary"
-  | "suggest"
-  | "segmentSubtitle"
-  | "transcribe"
-  | "recognizeText"
-  | "parseImage"
-  | "analyzeLayout"
-  | "evaluate"
-  | "synthesizeSpeech"
-  | "speak";
+export type Capability = (typeof PROVIDER_CAPABILITIES)[number];
 
 export interface AssetRef {
   assetId: string;
@@ -80,8 +69,11 @@ export interface TranslationInput {
     url?: string;
   };
 }
+export interface TranslatedTextItem extends TextItem {
+  sourceLanguage?: string;
+}
 export interface TranslationResult {
-  items: TextItem[];
+  items: TranslatedTextItem[];
   sourceLanguage?: string;
 }
 export type MessageContent =
@@ -198,8 +190,33 @@ export interface CapabilityMap {
     };
   };
   parseImage: {
-    input: CapabilityMap["recognizeText"]["input"];
-    result: OcrResult;
+    input: CapabilityMap["recognizeText"]["input"] & {
+      protocol?: "image-json";
+      sourceLanguage?: string;
+      targetLanguage?: string;
+      glossary?: Record<string, string>;
+    };
+    result: {
+      text?: string;
+      format: "text" | "markdown";
+      items?: OcrBlock[];
+      warnings?: string[];
+      translation?: {
+        text: string;
+        targetLanguage: string;
+        format: "text" | "markdown";
+      };
+      layout?: {
+        regions: Array<{
+          id: string;
+          type: string;
+          poly: number[][];
+          order: number;
+          text?: string;
+          translation?: string;
+        }>;
+      };
+    };
   };
   evaluate: {
     input: { state: DecisionState; questions: ProviderDecisionQuestions };
@@ -219,6 +236,8 @@ export interface CapabilityDescriptor {
   batch?: { supported: boolean; maxItems?: number };
   outputModes?: Array<"complete" | "stream">;
   inputModalities?: Array<"text" | "image" | "audio">;
+  includesTranslation?: boolean;
+  includesLayout?: boolean;
   coordinates?: boolean;
   taskModes?: Array<"doc" | "table" | "formula">;
   timestamps?: boolean;
@@ -245,6 +264,8 @@ export interface Invocation<TResult> {
 export interface ProviderSetting {
   key: string;
   label: string;
+  helpText?: string;
+  helpTextI18n?: Record<string, string>;
   type: "text" | "password" | "number" | "boolean" | "select";
   defaultValue?: string | number | boolean;
   isSecret?: boolean;
@@ -255,13 +276,20 @@ export interface ProviderSetting {
   max?: number;
   visibleForCapabilities?: Capability[];
 }
+export type ServiceImplementation =
+  | { kind: "native"; entry: string }
+  | { kind: "declarative"; rules?: DeclarativeRules; entry?: string };
+
+export type LegacyScriptImplementation = { kind: "script"; entry: string };
+
 export interface ServiceDefinition {
   id: string;
   name: string;
-  implementation: { kind: "native" | "script" | "declarative"; entry: string };
+  implementation: ServiceImplementation;
   capabilities: Partial<Record<Capability, CapabilityDescriptor>>;
   settings?: ProviderSetting[];
   modelField?: string;
+  allowCustomModel?: boolean;
   defaultPrompts?: Partial<
     Record<
       | "batch"
@@ -283,7 +311,7 @@ export interface ServiceDefinition {
         descriptionI18n?: Record<string, string>;
         systemPrompt?: string;
         userPrompt?: string;
-        protocol?: "text" | "json" | "line" | "xml";
+        protocol?: "text" | "json" | "line" | "xml" | "image-json";
       }>
     >
   >;
@@ -293,24 +321,41 @@ export interface ServiceDefinition {
   }>;
 }
 export interface PluginCompatibility {
-  apiVersion: 1;
+  apiVersion: (typeof SUPPORTED_SDK_VERSIONS)[number];
   kind?: "provider";
-  minHostVersion?: string;
+}
+
+export interface InlineIcon {
+  data: string;
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
 }
 
 export interface PluginManifest extends PluginCompatibility {
   id: string;
   name: string;
   version: string;
-  apiVersion: 1;
+  /** Markdown introduction. The host displays up to 1,000 text code points, including any ellipsis. */
+  description?: string;
+  descriptionI18n?: Record<string, string>;
+  freeTier?: "free" | "quota-limited" | "some-models" | "time-limited";
   services: ServiceDefinition[];
   sharedSettings?: ProviderSetting[];
-  icon?: string;
-  resources?: Array<{ id: string; path: string; mimeType: string }>;
-  permissions?: { network?: string[]; endpointFields?: string[] };
+  icon?: InlineIcon | string;
+  resources?: Record<string, { data: string; mimeType: string }>;
+  permissions?: {
+    network?: string[];
+    endpointFields?: string[];
+    originRewrite?: string[];
+  };
 }
 export interface DeclarativeCondition {
-  $if: { $ref: string };
+  $if: {
+    $ref: string;
+    equals?: unknown;
+    in?: string[];
+    startsWith?: string[];
+    caseInsensitive?: boolean;
+  };
   then?: unknown;
   else?: unknown;
 }
@@ -321,16 +366,31 @@ export interface DeclarativeReference {
   omitValues?: unknown[];
   transform?: "languages.toIso6391";
 }
+export type BuiltinProtocolId =
+  | "openai-chat-completions"
+  | "openai-audio-transcriptions"
+  | "openai-audio-transcriptions-json"
+  | "openai-audio-speech"
+  | "dashscope-multimodal-asr"
+  | "dashscope-omni-transcribe"
+  | "dashscope-omni-vision"
+  | "dashscope-mt-uni"
+  | "paddleocr-async-v2";
+
 export interface ProtocolHandlerRule {
-  protocol:
-    | "openai-chat-completions"
-    | "openai-audio-transcriptions"
-    | "openai-audio-speech";
+  protocol: BuiltinProtocolId;
   task: Exclude<Capability, "speak">;
+  options?: {
+    imageOrder?: "before-text" | "after-text";
+    resultFormat?: "text" | "markdown";
+    responseFormat?: "default" | "json" | "verbose_json" | "omit";
+    includeLanguage?: boolean;
+    includeTimestampGranularities?: boolean;
+  };
   request: {
     baseUrl: unknown;
     model: unknown;
-    auth: { type: "bearer"; secret: { $secret: string } };
+    auth?: { type: "bearer"; secret: { $secret: string } };
     parameters?: Record<string, unknown>;
   };
 }
@@ -345,9 +405,9 @@ export type DeclarativeRules =
   | { format: "protocol"; handlers: Record<string, ProtocolHandlerRule> };
 
 export interface ProviderSnapshot
-  extends ServiceDefinition,
+  extends Omit<ServiceDefinition, "implementation">,
     PluginCompatibility {
-  apiVersion: 1;
+  implementation: ServiceImplementation | LegacyScriptImplementation;
   source?: {
     pluginId: string;
     pluginName?: string;
@@ -355,6 +415,7 @@ export interface ProviderSnapshot
     version: string;
     external?: boolean;
   };
+  /** 仅用于展示/升级旧版脚本实例快照，新版运行时禁止执行 */
   code?: string;
   resources?: Record<string, { data: string; mimeType: string }>;
   rules?: DeclarativeRules;
@@ -368,11 +429,17 @@ export interface ProviderInstance {
   asrMaxDurationSeconds?: number;
   asrTimestampSupport?: "auto" | "supported" | "unsupported";
 }
-export type PackageSource =
+
+export type ActivePackageSource =
   | { kind: "github"; repoUrl: string; commitSha: string }
+  | { kind: "json"; url: string; archiveSha256?: string }
+  | { kind: "file" };
+
+export type LegacyPackageSource =
   | { kind: "zip"; url: string }
-  | { kind: "file" }
   | { kind: "directory" };
+
+export type PackageSource = ActivePackageSource | LegacyPackageSource;
 
 export interface ProviderPackageIndex extends PluginCompatibility {
   pluginId: string;
@@ -383,7 +450,12 @@ export interface ProviderPackageIndex extends PluginCompatibility {
   services: Array<
     Pick<
       ServiceDefinition,
-      "id" | "name" | "capabilities" | "modelField" | "models"
+      | "id"
+      | "name"
+      | "capabilities"
+      | "modelField"
+      | "models"
+      | "allowCustomModel"
     >
   >;
 }

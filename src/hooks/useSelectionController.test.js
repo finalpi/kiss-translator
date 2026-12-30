@@ -161,101 +161,6 @@ function renderController(props = {}) {
   };
 }
 
-test("renders iframe selection in the top document and keeps its context until activation", async () => {
-  detectLangFast.mockResolvedValue("en");
-  const controller = renderController();
-  const frame = document.createElement("iframe");
-  document.body.appendChild(frame);
-  frame.getBoundingClientRect = () => ({
-    left: 200,
-    top: 100,
-    width: 400,
-    height: 300,
-  });
-  await act(async () => {
-    window.dispatchEvent(
-      new MessageEvent("message", {
-        source: frame.contentWindow,
-        data: {
-          channel: "kiss-translator:selection:v1",
-          kind: "selection",
-          id: "frame-one",
-          session: "reader",
-          snapshot: {
-            text: "looking",
-            context: "He was looking at the mud.",
-            rect: { left: 20, right: 80, top: 30, bottom: 50 },
-            lastRect: { left: 20, right: 80, top: 30, bottom: 50 },
-            pointerPosition: { x: 80, y: 50 },
-          },
-        },
-      })
-    );
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-  expect(controller.state.showBtn).toBe(true);
-  expect(controller.state.position).toEqual({ x: 280, y: 150 });
-  await act(async () => controller.state.handleOpenTranbox());
-  expect(controller.state.showBox).toBe(true);
-  expect(controller.state.text).toBe("looking");
-  expect(controller.state.textContext).toBe("He was looking at the mud.");
-  await act(async () => {
-    frame.remove();
-    await Promise.resolve();
-  });
-  expect(controller.state.showBox).toBe(false);
-  act(() => controller.root.unmount());
-});
-
-test.each([true, false])(
-  "iframe outside clicks respect close-on-click-away=%s",
-  async (hideClickAway) => {
-    detectLangFast.mockResolvedValue("en");
-    const controller = renderController({ hideClickAway });
-    const frame = document.createElement("iframe");
-    document.body.appendChild(frame);
-    frame.getBoundingClientRect = () => ({
-      left: 0,
-      top: 0,
-      width: 400,
-      height: 300,
-    });
-    await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          source: frame.contentWindow,
-          data: {
-            channel: "kiss-translator:selection:v1",
-            kind: "selection",
-            id: "click-test",
-            session: "reader",
-            snapshot: { text: "looking", open: true },
-          },
-        })
-      );
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(controller.state.showBox).toBe(true);
-    act(() =>
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          source: frame.contentWindow,
-          data: {
-            channel: "kiss-translator:selection:v1",
-            kind: "click-away",
-            hasSelection: false,
-          },
-        })
-      )
-    );
-    expect(controller.state.showBox).toBe(!hideClickAway);
-    act(() => controller.root.unmount());
-    frame.remove();
-  }
-);
-
 async function dispatchWindowMouseup(
   delay = 200,
   { clientX = 0, clientY = 0 } = {}
@@ -348,59 +253,6 @@ describe("useSelectionController", () => {
     windowGetSelectionSpy.mockRestore();
     documentGetSelectionSpy.mockRestore();
     jest.useRealTimers();
-  });
-
-  test.each([true, false])(
-    "reader overlay pointerdown respects click-away=%s even with an old selection",
-    async (hideClickAway) => {
-      const controller = renderController({ hideClickAway });
-      const paragraph = createParagraph("The library is open.");
-      currentSelection = makeSelection("library", paragraph);
-      await dispatchWindowMouseup();
-      await act(async () => controller.state.handleOpenTranbox());
-      expect(controller.state.showBox).toBe(true);
-      const overlay = document.createElement("div");
-      document.body.appendChild(overlay);
-      overlay.addEventListener("pointerdown", (event) =>
-        event.stopPropagation()
-      );
-      act(() =>
-        overlay.dispatchEvent(
-          new MouseEvent("pointerdown", { bubbles: true, button: 0 })
-        )
-      );
-      expect(controller.state.showBox).toBe(!hideClickAway);
-      act(() => controller.root.unmount());
-    }
-  );
-
-  test("pointerdown inside the shadow panel or trigger preserves the panel", async () => {
-    const controller = renderController({ hideClickAway: true });
-    currentSelection = makeSelection(
-      "library",
-      createParagraph("The library is open.")
-    );
-    await dispatchWindowMouseup();
-    await act(async () => controller.state.handleOpenTranbox());
-    const { wrapper } = createPanelTarget();
-    const input = document.createElement("input");
-    wrapper.appendChild(input);
-    const button = document.createElement("button");
-    button.className = "KT-tranbtn";
-    document.body.appendChild(button);
-    for (const target of [input, button]) {
-      act(() =>
-        target.dispatchEvent(
-          new MouseEvent("pointerdown", {
-            bubbles: true,
-            composed: true,
-            button: 0,
-          })
-        )
-      );
-      expect(controller.state.showBox).toBe(true);
-    }
-    act(() => controller.root.unmount());
   });
 
   test("keeps page selections pending until the trigger button in click mode", async () => {
@@ -1050,42 +902,6 @@ describe("useSelectionController", () => {
     });
   });
 
-  test("temporary follow size restores the preferred size for the next selection", async () => {
-    Object.defineProperty(window, "innerWidth", {
-      configurable: true,
-      value: 1075,
-    });
-    Object.defineProperty(window, "innerHeight", {
-      configurable: true,
-      value: 736,
-    });
-    const preferred = { w: 800, h: 600 };
-    const controller = renderController({
-      followSelection: true,
-      boxOffsetY: 10,
-      boxSize: preferred,
-    });
-    const paragraph = createParagraph("The library is open.");
-    currentSelection = makeSelection("library", paragraph, {
-      left: 500,
-      right: 560,
-      top: 410,
-      bottom: 430,
-    });
-    await dispatchWindowMouseup();
-    expect(controller.state.followBoxSize).toEqual({ w: 800, h: 332 });
-    expect(preferred).toEqual({ w: 800, h: 600 });
-    currentSelection = makeSelection("library", paragraph, {
-      left: 500,
-      right: 560,
-      top: 20,
-      bottom: 40,
-    });
-    await dispatchWindowMouseup();
-    expect(controller.state.followBoxSize).toEqual(preferred);
-    act(() => controller.root.unmount());
-  });
-
   test("positions the followed box above a selection near the viewport bottom", async () => {
     Object.defineProperty(window, "innerHeight", {
       configurable: true,
@@ -1112,8 +928,8 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 20,
-      // Selection top 420 - outer height (200 + TRANBOX_CHROME_HEIGHT 68) - boxOffsetY 10.
-      // Update this expectation when the constant in tranboxPosition.js changes.
+      // 选区顶部 420 - 面板外部高度 (200 + TRANBOX_CHROME_HEIGHT 68) - 偏移 10。
+      // tranboxPosition.js 中的高度常量变化时，同步更新此预期值。
       y: 142,
     });
 
@@ -1122,7 +938,7 @@ describe("useSelectionController", () => {
     });
   });
 
-  test("places a tall followed box beside the selection", async () => {
+  test("clamps the followed box inside the viewport when neither side fits", async () => {
     Object.defineProperty(window, "innerHeight", {
       configurable: true,
       writable: true,
@@ -1147,7 +963,7 @@ describe("useSelectionController", () => {
 
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
-      x: 38,
+      x: 20,
       y: 0,
     });
 
@@ -1156,7 +972,7 @@ describe("useSelectionController", () => {
     });
   });
 
-  test("bounds an oversized followed box beside the selection", async () => {
+  test("falls back to the viewport top when the followed box is taller than the viewport", async () => {
     Object.defineProperty(window, "innerHeight", {
       configurable: true,
       writable: true,
@@ -1181,7 +997,7 @@ describe("useSelectionController", () => {
 
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
-      x: 38,
+      x: 20,
       y: 0,
     });
 
@@ -1219,7 +1035,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 78,
+      y: 70,
     });
 
     currentSelection = makeSelection("open", pageParagraph, {
@@ -1237,7 +1053,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 78,
+      y: 70,
     });
 
     act(() => {
@@ -1287,7 +1103,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(2);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 428,
+      y: 420,
     });
 
     act(() => {
@@ -1338,7 +1154,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(2);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 428,
+      y: 420,
     });
 
     act(() => {
@@ -1401,7 +1217,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(2);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 428,
+      y: 420,
     });
 
     act(() => {
@@ -1487,7 +1303,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 78,
+      y: 70,
     });
 
     currentSelection = makeSelection("open", pageParagraph, {
@@ -1513,7 +1329,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(2);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 428,
+      y: 420,
     });
 
     act(() => {
@@ -1550,7 +1366,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 78,
+      y: 70,
     });
 
     currentSelection = makeSelection("open", pageParagraph, {
@@ -1568,7 +1384,7 @@ describe("useSelectionController", () => {
     expect(controller.setBoxPosition).toHaveBeenCalledTimes(1);
     expect(controller.setBoxPosition).toHaveBeenLastCalledWith({
       x: 150,
-      y: 78,
+      y: 70,
     });
 
     act(() => {

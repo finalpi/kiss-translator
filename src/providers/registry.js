@@ -40,6 +40,12 @@ export function createProviderRegistry({
         const instance = await resolveInstance(serviceId);
         if (invocation.signal.aborted) throw invocation.signal.reason;
         if (instance?.provider) assertPluginCompatibility(instance.provider);
+        // 旧版脚本插件在能力校验之前直接返回专用错误码，避免被通用 SERVICE_UNAVAILABLE 掩盖
+        if (instance?.provider?.implementation?.kind === "script")
+          throw providerError(
+            "LEGACY_SCRIPT_UNSUPPORTED",
+            "Legacy script plugins are no longer supported. Update the plugin to its declarative version and upgrade this service."
+          );
         if (
           instance?.enabledCapabilities !== undefined &&
           (!Array.isArray(instance.enabledCapabilities) ||
@@ -97,6 +103,16 @@ export function createProviderRegistry({
         }
         input = withDefaultPromptInput(instance, capability, input);
         validateInput(capability, input);
+        if (
+          capability === "parseImage" &&
+          input.protocol === "image-json" &&
+          !descriptor.includesTranslation &&
+          !descriptor.includesLayout
+        )
+          throw providerError(
+            "TASK_UNSUPPORTED",
+            "This service does not support structured image results."
+          );
         if (capability === "chat") {
           const modalities = descriptor.inputModalities || ["text"];
           for (const message of input.messages) {

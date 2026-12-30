@@ -1,18 +1,15 @@
 import { downloadProviderPackage } from "./package";
 import { providerError } from "./capabilities";
 import { capabilityLabelKeys } from "./capabilityLabels";
+import { isFreeTier } from "./freeTier";
 import { validateCapabilities } from "./instances";
-import { SDK_VERSION } from "./sdk/version";
 
-import {
-  assertPluginCompatibility,
-  validatePluginCompatibilityFields,
-} from "./compatibility";
+import { assertPluginCompatibility } from "./compatibility";
 
 export const OFFICIAL_REPOSITORY =
   "https://github.com/fishjar/kiss-translator-plugins";
-export const OFFICIAL_BASE =
-  "https://raw.githubusercontent.com/fishjar/kiss-translator-plugins/dist/";
+const RAW_GITHUB = "https://raw.githubusercontent.com/";
+export const OFFICIAL_BASE = `${RAW_GITHUB}fishjar/kiss-translator-plugins/dist/`;
 export const COMMUNITY_PAGE_SIZE = 10;
 const COMMUNITY_RESULT_LIMIT = 1000;
 const PREFIX = "kiss-plugin-directory-v1:";
@@ -45,7 +42,7 @@ function writeDirectoryCache(key, value) {
 export async function fetchDirectoryJson(
   url,
   fetchImpl = globalThis.fetch,
-  { revalidate = false } = {}
+  { revalidate = false, maxBytes = 1024 * 1024 } = {}
 ) {
   const controller = new AbortController();
   let reader;
@@ -98,10 +95,10 @@ export async function fetchDirectoryJson(
       const { value, done } = await Promise.race([reader.read(), timeout]);
       if (done) break;
       size += value.byteLength;
-      if (size > 1024 * 1024)
+      if (size > maxBytes)
         throw providerError(
           "RESOURCE_BUDGET_EXCEEDED",
-          "Plugin directory exceeds 1 MiB."
+          `Plugin directory exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB.`
         );
       chunks.push(value);
     }
@@ -122,7 +119,7 @@ export async function fetchDirectoryJson(
 
 export function validateOfficialDirectory(data) {
   if (
-    data?.schemaVersion !== 1 ||
+    data?.schemaVersion !== 2 ||
     !Array.isArray(data.plugins) ||
     data.plugins.length > 500
   )
@@ -131,7 +128,7 @@ export function validateOfficialDirectory(data) {
       "Unsupported official plugin directory."
     );
   const ids = new Set();
-  for (const entry of data.plugins) {
+  const plugins = data.plugins.map((entry) => {
     if (
       !entry ||
       !/^[a-z][a-z0-9-]{1,100}$/.test(entry.id) ||
@@ -140,9 +137,10 @@ export function validateOfficialDirectory(data) {
       !Number.isSafeInteger(entry.apiVersion) ||
       entry.apiVersion < 1 ||
       typeof entry.name !== "string" ||
+      (entry.freeTier !== undefined && !isFreeTier(entry.freeTier)) ||
       !/^[a-f0-9]{64}$/.test(entry.sha256) ||
       entry.downloadUrl !==
-        `${OFFICIAL_BASE}${entry.id}/${entry.version}.zip` ||
+        `${OFFICIAL_BASE}${entry.id}/${entry.version}.json` ||
       !Array.isArray(entry.capabilities) ||
       !entry.capabilities.every((value) => typeof value === "string")
     )
@@ -152,13 +150,20 @@ export function validateOfficialDirectory(data) {
       );
     if (entry.kind !== undefined && typeof entry.kind !== "string")
       throw providerError("INVALID_PACKAGE", "Invalid plugin kind.");
-    validatePluginCompatibilityFields({
-      apiVersion: SDK_VERSION,
-      minHostVersion: entry.minHostVersion,
-    });
     ids.add(entry.id);
-  }
-  return data;
+    const { iconUrl, ...plugin } = entry;
+    if (Object.hasOwn(entry, "iconUrl")) {
+      const iconBase = `${OFFICIAL_BASE}${entry.id}/${entry.version}.icon.`;
+      if (
+        !["png", "jpg", "jpeg", "webp"].some(
+          (ext) => iconUrl === iconBase + ext
+        )
+      )
+        return plugin;
+    }
+    return entry;
+  });
+  return { ...data, plugins };
 }
 
 function isRepositoryName(name) {
@@ -212,6 +217,35 @@ function directoryTranslations(value) {
   );
 }
 
+export function communityPluginIconUrl(fullName, icon) {
+  if (
+    icon &&
+    typeof icon === "object" &&
+    ["image/png", "image/jpeg", "image/webp"].includes(icon.mimeType) &&
+    typeof icon.data === "string" &&
+    icon.data.length > 0 &&
+    icon.data.length <= 400000 &&
+    /^[A-Za-z0-9+/=\s]+$/.test(icon.data)
+  ) {
+    return `data:${icon.mimeType};base64,${icon.data.replace(/\s+/g, "")}`;
+  }
+  if (
+    !isRepositoryName(fullName) ||
+    typeof icon !== "string" ||
+    !/\.(?:png|jpe?g|webp)$/i.test(icon) ||
+    /[\\:\p{Cc}]/u.test(icon)
+  )
+    return;
+  const parts = icon.split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) return;
+  try {
+    return `${RAW_GITHUB}${fullName}/HEAD/${parts.map(encodeURIComponent).join("/")}`;
+  } catch {
+    // An invalid Unicode path should not hide the rest of the plugin metadata.
+    return;
+  }
+}
+
 function communityPluginSummary(data, capabilities) {
   if (
     typeof data?.name !== "string" ||
@@ -222,11 +256,21 @@ function communityPluginSummary(data, capabilities) {
   )
     return null;
   return {
+    ...(typeof data.id === "string" &&
+      /^[a-z][a-z0-9-]{1,100}$/.test(data.id) && { id: data.id }),
+    ...(Number.isSafeInteger(data.apiVersion) &&
+      data.apiVersion >= 1 && { apiVersion: data.apiVersion }),
     name: data.name,
     version: data.version,
     description: typeof data.description === "string" ? data.description : "",
     nameI18n: directoryTranslations(data.nameI18n),
     descriptionI18n: directoryTranslations(data.descriptionI18n),
+    ...((typeof data.icon === "string" ||
+      (data.icon &&
+        typeof data.icon === "object" &&
+        typeof data.icon.data === "string" &&
+        typeof data.icon.mimeType === "string")) && { icon: data.icon }),
+    ...(isFreeTier(data.freeTier) && { freeTier: data.freeTier }),
     capabilities: [
       ...new Set(
         capabilities.filter(
@@ -245,7 +289,13 @@ function summarizeCommunityManifest(manifest) {
     !Number.isSafeInteger(manifest.apiVersion) ||
     manifest.apiVersion < 1 ||
     !Array.isArray(manifest.services) ||
-    !manifest.services.length
+    !manifest.services.length ||
+    !manifest.services.every(
+      (service) =>
+        service?.implementation?.kind === "declarative" &&
+        service.implementation.rules &&
+        typeof service.implementation.rules === "object"
+    )
   )
     return null;
   const capabilities = manifest.services.flatMap((service) => {
@@ -260,7 +310,8 @@ export async function loadCommunityPluginMetadata(
   { force = false, fetchImpl } = {}
 ) {
   if (!isRepositoryName(fullName)) return null;
-  const key = `community:manifest:${fullName.toLowerCase()}`;
+  // 升级摘要缓存键版本，确保缓存中包含 id 与 apiVersion 以支持已安装外部插件版本比对
+  const key = `community:manifest:v3:${fullName.toLowerCase()}`;
   const cached = readDirectoryCache(key);
   const ttl = force || cached?.data === null ? REFRESH_INTERVAL : COMMUNITY_TTL;
   if (cached && Date.now() - cached.time < ttl) {
@@ -273,8 +324,12 @@ export async function loadCommunityPluginMetadata(
   }
   if (inflight.has(key)) return inflight.get(key);
   const request = (async () => {
-    const url = `https://raw.githubusercontent.com/${fullName}/HEAD/manifest.json`;
-    const data = await fetchDirectoryJson(url, fetchImpl, { revalidate: force })
+    const url = `${RAW_GITHUB}${fullName}/HEAD/manifest.json`;
+    // 社区单文件声明式 manifest.json 内联规则与图标，体积上限与安装器 MAX_PACKAGE (2 MiB) 保持一致
+    const data = await fetchDirectoryJson(url, fetchImpl, {
+      revalidate: force,
+      maxBytes: 2 * 1024 * 1024,
+    })
       .then(summarizeCommunityManifest)
       .catch(() => null);
     writeDirectoryCache(key, { data, time: Date.now() });
@@ -331,7 +386,7 @@ export async function loadPluginDirectory(
     try {
       const url =
         kind === "official"
-          ? `${OFFICIAL_BASE}catalog.json`
+          ? `${OFFICIAL_BASE}catalog-v2.json`
           : `https://api.github.com/search/repositories?q=${encodeURIComponent("topic:kiss-translator-plugin archived:false fork:false")}&sort=stars&order=desc&per_page=${COMMUNITY_PAGE_SIZE}&page=${page}`;
       const data = await fetchDirectoryJson(url, fetchImpl);
       const validated =
@@ -368,7 +423,7 @@ export async function loadPluginDirectory(
 }
 
 export async function downloadOfficialPlugin(entry, signal, fetchImpl) {
-  validateOfficialDirectory({ schemaVersion: 1, plugins: [entry] });
+  validateOfficialDirectory({ schemaVersion: 2, plugins: [entry] });
   assertPluginCompatibility(entry);
   const pack = await downloadProviderPackage(entry.downloadUrl, fetchImpl, {
     signal,

@@ -4,11 +4,15 @@
  */
 
 import React, { useLayoutEffect, useRef, useState } from "react";
-import TranslateRoundedIcon from "@mui/icons-material/TranslateRounded";
-import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
-import ViewQuiltRoundedIcon from "@mui/icons-material/ViewQuiltRounded";
-import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
-import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import { hexToHsl, hslToHex } from "../../styles/m3";
+import { useIconAccent } from "../../hooks/useIconAccent";
+import {
+  TranslateRoundedIcon,
+  TuneRoundedIcon,
+  ViewQuiltRoundedIcon,
+  CloseRoundedIcon,
+  DownloadRoundedIcon,
+} from "../../components/icons";
 import Alert from "@mui/material/Alert";
 import Snackbar from "@mui/material/Snackbar";
 import Portal from "@mui/material/Portal";
@@ -30,6 +34,11 @@ export default function DualActionButton({
   visible = true,
   i18n = (k, d) => d || k,
 }) {
+  // Preserve the selected saturation and darken the rendered color on hover.
+  const { accent } = useIconAccent();
+  const { h, s, l } = hexToHsl(accent.primary);
+  const accentHover = hslToHex(h, s, l - 6);
+
   const containerRef = useRef(null);
   const downloadPending = useRef(false);
   const [downloading, setDownloading] = useState(false);
@@ -69,7 +78,6 @@ export default function DualActionButton({
       setDownloading(false);
     }
   };
-
   if (!visible) return null;
 
   const handleMenu = (e) => {
@@ -190,10 +198,15 @@ export default function DualActionButton({
           justifyContent: "center",
           width: "26px",
           height: "26px",
-          background: isLayoutActive ? "#1976d2" : "transparent",
+          background: isLayoutActive ? accent.primary : "transparent",
           border: "none",
+          // 选中实心块与非选中态在深色操作栏上的边界对比以高对比描边承载
+          // （非文本对比口径 ≥3:1），描边随选中态出现/消失。
+          boxShadow: isLayoutActive
+            ? "0 0 0 1px rgba(255, 255, 255, 0.7)"
+            : "none",
           color: isLayoutActive
-            ? "#ffffff"
+            ? accent.onPrimary
             : hasLayoutService
               ? "#ffffff"
               : "rgba(255, 255, 255, 0.4)",
@@ -242,9 +255,9 @@ export default function DualActionButton({
           justifyContent: "center",
           width: "26px",
           height: "26px",
-          background: "#1976d2",
+          background: accent.primary,
           border: "none",
-          color: "#ffffff",
+          color: accent.onPrimary,
           borderRadius: "4px",
           cursor: "pointer",
           outline: "none",
@@ -252,10 +265,10 @@ export default function DualActionButton({
           transition: "background-color 0.15s ease",
         }}
         onMouseEnter={(e) => {
-          e.currentTarget.style.backgroundColor = "#1565c0";
+          e.currentTarget.style.backgroundColor = accentHover;
         }}
         onMouseLeave={(e) => {
-          e.currentTarget.style.backgroundColor = "#1976d2";
+          e.currentTarget.style.backgroundColor = accent.primary;
         }}
       >
         <TranslateRoundedIcon style={{ fontSize: "16px" }} />

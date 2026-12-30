@@ -1,9 +1,16 @@
+import { requiresStructuredImageHost } from "../../fileTranslation/recognition";
+import { visualDocumentBlocks } from "../../libs/document/visualResult";
+import { hasReusableImageTranslation } from "../../providers/imageResult";
 import {
   documentRecognitionSelection,
   documentOcrBlocks,
   documentRecognitionKey,
 } from "../../libs/pdf/recognition";
-import { runTranslationTasks } from "../../libs/translationTasks";
+import {
+  createTranslationRequestWindow,
+  indexedTranslationTasks,
+  runBoundedTranslationTasks,
+} from "../../libs/translationTasks";
 import TocDrawer from "./TocDrawer";
 import {
   forwardRef,
@@ -40,15 +47,17 @@ import {
 } from "@mui/material";
 import { useFileTranslation } from "./State";
 import { DEFAULT_FILE_TRANSLATE_SETTING } from "../../config";
-import ChevronLeftRoundedIcon from "@mui/icons-material/ChevronLeftRounded";
-import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
-import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
-import ZoomInRoundedIcon from "@mui/icons-material/ZoomInRounded";
-import ZoomOutRoundedIcon from "@mui/icons-material/ZoomOutRounded";
-import StopRoundedIcon from "@mui/icons-material/StopRounded";
-import MenuBookRoundedIcon from "@mui/icons-material/MenuBookRounded";
-import MenuRoundedIcon from "@mui/icons-material/MenuRounded";
-import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import {
+  ChevronLeftRoundedIcon,
+  ChevronRightRoundedIcon,
+  ExpandMoreRoundedIcon,
+  ZoomInRoundedIcon,
+  ZoomOutRoundedIcon,
+  StopRoundedIcon,
+  MenuBookRoundedIcon,
+  MenuRoundedIcon,
+  SearchRoundedIcon,
+} from "../../components/icons";
 import { openPdf } from "../../libs/pdf/pdfDocument";
 import {
   MissingDocumentModel,
@@ -68,10 +77,16 @@ import {
 } from "../../libs/document/markdown";
 import { exportDocument } from "../../libs/document/export";
 import {
+  documentAssetPath,
   DocumentAssetPreview,
   normalizeDocumentAssets,
 } from "../../libs/document/assets";
 import PdfPage from "./PdfPage";
+import { createDocumentSession } from "../../fileTranslation/documentSession";
+import {
+  useDocumentWindow,
+  useMeasuredDocumentItem,
+} from "./useDocumentWindow";
 import ReaderAlert from "./ReaderAlert";
 import "katex/dist/katex.min.css";
 import "./PdfWorkspace.css";
@@ -175,6 +190,33 @@ function SourceToolbar({
 }
 
 const PREF_KEY = "kiss_pdf_reader";
+function MeasuredPdfItem({ index, measure, children }) {
+  const ref = useRef(null);
+  useMeasuredDocumentItem(ref, index, measure);
+  return (
+    <div ref={ref} style={{ display: "flow-root" }}>
+      {children}
+    </div>
+  );
+}
+
+function applyPdfTranslation(block, translation) {
+  return {
+    ...block,
+    status: translation.status,
+    targetRaw: translation.targetRaw,
+    bilingualRaw: translation.bilingualRaw,
+    targetAst: translation.targetAst,
+    bilingualAst: translation.bilingualAst,
+    storedTranslation: translation.storedTranslation,
+    translationKey: translation.translationKey,
+    translationFromImage: translation.translationFromImage,
+    error: translation.error,
+    bilingualVersion: translation.bilingualVersion,
+    translationRepairRequired: translation.translationRepairRequired,
+  };
+}
+
 function pdfPageScale(page) {
   const scale = Number(page.dataset.scale);
   return Number.isFinite(scale) && scale > 0 ? scale : 1;
@@ -214,7 +256,7 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     const registry = assetPreview.current;
     return () => registry.clear();
   }, [file]);
-  const { context, client, connected, openSettings, i18n } =
+  const { context, client, connected, openSettings, i18n, waitForSceneSave } =
     useFileTranslation();
   const kind = isPdf ? "pdf" : "markdown",
     scene = {
@@ -222,39 +264,7 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       ...context.scenes[kind],
     };
 
-  const effectiveHasLayoutService = useMemo(() => {
-    if (typeof hasLayoutService === "boolean") return hasLayoutService;
-    if (Array.isArray(context?.services)) {
-      return context.services.some(
-        (api) =>
-          !api.isDisabled && api.enabledCapabilities?.includes("analyzeLayout")
-      );
-    }
-    return true;
-  }, [hasLayoutService, context?.services]);
-
-  const effectiveLayoutApi = useMemo(() => {
-    if (activeLayoutApi) return activeLayoutApi;
-    if (Array.isArray(context?.services)) {
-      const api = scene.layoutApiSlug
-        ? context.services.find((api) => api.apiSlug === scene.layoutApiSlug)
-        : context.services.find(
-            (api) =>
-              !api.isDisabled &&
-              api.layoutAvailable !== false &&
-              api.enabledCapabilities?.includes("analyzeLayout")
-          );
-      return api &&
-        !api.isDisabled &&
-        api.layoutAvailable !== false &&
-        api.enabledCapabilities?.includes("analyzeLayout")
-        ? api
-        : null;
-    }
-    return null;
-  }, [activeLayoutApi, context?.services, scene.layoutApiSlug]);
-  const [localScene, setLocalScene] = useState(scene),
-    [pref, setPref] = useState(preferences),
+  const [pref, setPref] = useState(preferences),
     [pdf, setPdf] = useState(null),
     [bookmarks, setBookmarks] = useState([]),
     [result, setResult] = useState(null),
@@ -308,13 +318,87 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     highlightTimer = useRef(null),
     raf = useRef(null),
     anchor = useRef(null);
+  const pageStore = useRef(null);
+  const downloadTask = useRef(null);
+  useEffect(() => () => downloadTask.current?.abort(), [file]);
+  useEffect(() => {
+    if (!pdf || (pdf.numPages <= 24 && (file?.size || 0) < 32 * 1024 ** 2))
+      return;
+    const session = createDocumentSession();
+    pageStore.current = session;
+    return () => {
+      pageStore.current = null;
+      session.close();
+    };
+  }, [pdf, file?.size]);
+  const pdfList = useRef(null);
+  const mdList = useRef(null);
+  const pendingPageJump = useRef(null);
+  const requestTranslation = useMemo(createTranslationRequestWindow, []);
+  const largePdf = Number(pdf?.numPages) > 24;
+  const largeBlocks = largePdf || blocks.length > 120;
+  const pageWindow = useDocumentWindow(
+    largePdf ? pdf.numPages : 0,
+    pdfScroll,
+    pdfList,
+    pageWidth * zoom * 1.3 + 40,
+    1,
+    { documentKey: pdf, layoutKey: `${zoom}:${pageWidth}` }
+  );
+  const blockWindow = useDocumentWindow(
+    largeBlocks ? blocks.length : 0,
+    mdScroll,
+    mdList,
+    180,
+    3,
+    { documentKey: file || markdownContent, layoutKey: mode }
+  );
+  const jumpPageWindow = pageWindow.jump;
+  const jumpBlockWindow = blockWindow.jump;
+  const visibleBlocks = useMemo(
+    () =>
+      largeBlocks ? blocks.slice(blockWindow.start, blockWindow.end) : blocks,
+    [largeBlocks, blocks, blockWindow.start, blockWindow.end]
+  );
+  const [visibleTranslations, setVisibleTranslations] = useState(new Map());
+  useEffect(() => {
+    let active = true;
+    const store = pageStore.current;
+    const keys = visibleBlocks
+      .map((block) => block.storedTranslation)
+      .filter(Boolean);
+    if (store && mode !== "source" && keys.length)
+      void Promise.all(keys.map(async (key) => [key, await store.get(key)]))
+        .then((pairs) => {
+          if (active) setVisibleTranslations(new Map(pairs));
+        })
+        .catch((error) => {
+          if (active) setError(error.message);
+        });
+    else setVisibleTranslations((old) => (old.size ? new Map() : old));
+    return () => {
+      active = false;
+    };
+  }, [visibleBlocks, mode]);
+  const shownBlocks = useMemo(
+    () =>
+      visibleBlocks.map((block) => {
+        const translation = visibleTranslations.get(block.storedTranslation);
+        return translation
+          ? { ...block, ...translation }
+          : block.storedTranslation && mode !== "source"
+            ? { ...block, status: "busy" }
+            : block;
+      }),
+    [visibleBlocks, visibleTranslations, mode]
+  );
   const hasLayoutResult = Boolean(Object.keys(layoutRegions).length);
   const busy =
     ["opening", "parsing", "translating", "detecting"].includes(phase) ||
     translationBusy ||
     automaticBusy;
   blocksRef.current = blocks;
-  const config = { ...scene, ...localScene };
+  const config = scene;
   useEffect(() => {
     if (
       !isPdf &&
@@ -324,10 +408,6 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
         "Markdown 引用了相对图片路径，单文件上传无法读取这些图片；本轮不支持文件夹上传。"
       );
   }, [isPdf, markdownContent]);
-  useEffect(() => {
-    setLocalScene(scene);
-  }, [context.scenes, kind]); // eslint-disable-line react-hooks/exhaustive-deps
-
   useEffect(() => {
     try {
       localStorage.setItem(PREF_KEY, JSON.stringify(pref));
@@ -496,7 +576,9 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       setResult(null);
       setBlocks(isPdf ? [] : parseDocumentMarkdown(markdownContent));
     }
-    const release = assetPreview.current.sync(assets);
+    const release = assets.some((asset) => asset.storedBlob)
+      ? () => {}
+      : registry.sync(assets);
     if (assets.some((asset) => asset.url)) {
       const normalized = normalizeDocumentAssets(result, assets);
       resultRef.current = normalized;
@@ -514,6 +596,53 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     };
     // Asset identity, rather than each progress snapshot, controls URL allocation.
   }, [result?.assets, file, isPdf, markdownContent]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const assets = result?.assets;
+    const store = pageStore.current;
+    if (!store || !assets?.some((asset) => asset.storedBlob)) return;
+    let active = true;
+    const names = new Set();
+    for (const block of shownBlocks) {
+      for (const text of [block.raw, block.targetRaw, block.bilingualRaw]) {
+        if (!text) continue;
+        for (const match of text.matchAll(/assets\/([\w-]+\.png)/g))
+          names.add(match[1]);
+      }
+    }
+    const registry = assetPreview.current;
+    let release, timer;
+    void Promise.all(
+      assets
+        .filter((asset) => names.has(asset.name))
+        .map(async (asset) =>
+          asset.storedBlob
+            ? {
+                ...asset,
+                blob:
+                  registry.entries.get(documentAssetPath(asset.name))?.blob ||
+                  (await store.get(asset.storedBlob)),
+              }
+            : asset
+        )
+    )
+      .then((visibleAssets) => {
+        if (!active) return;
+        release = registry.sync(visibleAssets);
+        updateAssetPreview((version) => version + 1);
+        timer = setTimeout(() => {
+          release();
+          release = undefined;
+        }, 0);
+      })
+      .catch((error) => {
+        if (active) setError(error.message);
+      });
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      release?.();
+    };
+  }, [result?.assets, shownBlocks]);
   const publishBlocks = (next) => {
     next = next.map(restoreDocumentBilingual);
     blocksRef.current = next;
@@ -521,29 +650,22 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       resultRef.current = { ...resultRef.current, blocks: next };
     setBlocks(next);
   };
-  const retainTranslations = (next, previous = blocksRef.current) =>
-    next && {
+  const retainTranslations = (next, previous = blocksRef.current) => {
+    if (!next) return next;
+    const byId = new Map(previous.map((item) => [item.id, item]));
+    return {
       ...next,
       blocks: next.blocks.map((block) => {
-        const old = previous.find(
-          (item) => item.id === block.id && item.raw === block.raw
-        );
-        return old
-          ? {
-              ...block,
-              status: old.status,
-              targetRaw: old.targetRaw,
-              bilingualRaw: old.bilingualRaw,
-              targetAst: old.targetAst,
-              bilingualAst: old.bilingualAst,
-              translationKey: old.translationKey,
-              error: old.error,
-              bilingualVersion: old.bilingualVersion,
-              translationRepairRequired: old.translationRepairRequired,
-            }
+        const old = byId.get(block.id);
+        return old &&
+          old.raw === block.raw &&
+          JSON.stringify(old?.visualResult) ===
+            JSON.stringify(block.visualResult)
+          ? applyPdfTranslation(block, old)
           : block;
       }),
     };
+  };
   const commit = (next) => {
     next = retainTranslations(normalizeDocumentAssets(next, next.assets));
     resultRef.current = next;
@@ -552,25 +674,122 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     enqueueTranslation.current?.(next);
     return next;
   };
-  const settingsKey = JSON.stringify({
-    fromLang: config.fromLang,
-    toLang: config.toLang,
-    apiSlug: config.apiSlug,
-    promptSlug: config.promptSlug,
-  });
+  const taskSettings = (snapshot) => {
+    const config = {
+      ...DEFAULT_FILE_TRANSLATE_SETTING[kind],
+      ...snapshot.scenes[kind],
+    };
+    const layoutServices = snapshot.services?.filter(
+      (api) =>
+        !api.isDisabled && api.enabledCapabilities?.includes("analyzeLayout")
+    );
+    const layoutApi =
+      (snapshot === context && activeLayoutApi) ||
+      layoutServices?.find(
+        (api) =>
+          api.layoutAvailable !== false &&
+          (!config.layoutApiSlug || api.apiSlug === config.layoutApiSlug)
+      );
+    return {
+      context: snapshot,
+      config,
+      layoutApi,
+      hasLayout:
+        snapshot === context && typeof hasLayoutService === "boolean"
+          ? hasLayoutService
+          : layoutServices
+            ? layoutServices.length > 0
+            : true,
+      settingsKey: JSON.stringify({
+        fromLang: config.fromLang,
+        toLang: config.toLang,
+        apiSlug: config.apiSlug,
+        promptSlug: config.promptSlug,
+        terminologySignature: snapshot.terminologySignatures?.pdf,
+        serviceSignature: snapshot.services?.find(
+          (api) => api.apiSlug === config.apiSlug
+        )?.translationSignature,
+        prompt: snapshot.prompts?.find(
+          (prompt) => prompt.slug === config.promptSlug
+        ),
+      }),
+      visualSignature: JSON.stringify([
+        config.recognitionService,
+        config.vlmPromptSlug,
+        snapshot.services?.find(
+          (api) => api.apiSlug === config.recognitionService?.apiSlug
+        )?.recognitionSignature,
+        config.fromLang,
+        config.toLang,
+        config.terms,
+        config.aiTerms,
+        config.termsList,
+        snapshot.visualSignatures?.pdf || snapshot.terminologySignatures?.pdf,
+        snapshot.prompts?.find(
+          (prompt) => prompt.slug === config.vlmPromptSlug
+        ),
+      ]),
+    };
+  };
+  const currentTaskSettings = taskSettings(context);
+  const { visualSignature } = currentTaskSettings;
+  const reusableVisual = (block, task) =>
+    block.visualResult &&
+    block.translationFromImage !== false &&
+    hasReusableImageTranslation(block.visualResult, task.config.toLang);
+  const previousVisualSignature = useRef(visualSignature);
+  const preparingPdf = useRef(null);
+  const invalidateVisualBlocks = () => {
+    const next = blocksRef.current
+      .filter((block) => !block.visualResult)
+      .map((block) =>
+        block.status === "busy" ? { ...block, status: "idle" } : block
+      );
+    if (resultRef.current)
+      resultRef.current = {
+        ...resultRef.current,
+        recognitionKey: undefined,
+        complete: false,
+        blocks: next,
+      };
+    publishBlocks(next);
+  };
+  useEffect(() => {
+    if (
+      previousVisualSignature.current === visualSignature ||
+      preparingPdf.current
+    )
+      return;
+    previousVisualSignature.current = visualSignature;
+    if (!isPdf || phase === "opening") return;
+    ++operation.current;
+    abortRef.current?.abort();
+    translationRun.current?.abort.abort();
+    translationRun.current = null;
+    if (automaticRun.current) automaticRun.current.cancelled = true;
+    automaticRun.current = null;
+    enqueueTranslation.current = null;
+    setPhase("idle");
+    setTranslationBusy(false);
+    setAutomaticBusy(false);
+    setProgress(null);
+    setTranslationProgress(null);
+    invalidateVisualBlocks();
+  }, [visualSignature]); // eslint-disable-line react-hooks/exhaustive-deps
   const readyBlock = (block, current = resultRef.current) =>
     !isPdf ||
     block.translationReady === true ||
     (block.translationReady === undefined &&
       current?.complete &&
       !block.pendingSourceIds?.length);
-  const pendingTranslation = (block) =>
+  const pendingTranslation = (block, task = currentTaskSettings) =>
     readyBlock(block) &&
+    !reusableVisual(block, task) &&
     isTranslatableBlock(block) &&
     (ignoreCache ||
-      block.translationKey !== settingsKey ||
+      block.translationKey !== task.settingsKey ||
       block.status !== "done");
-  const readyCount = blocks.filter(pendingTranslation).length;
+  const readyCount = blocks.filter((block) => pendingTranslation(block)).length;
   const canTranslate =
     connected &&
     !translationBusy &&
@@ -600,46 +819,47 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     setProgress(null);
     setTranslationProgress(null);
   };
+  const preparePdf = async (signal) => {
+    if (!isPdf || !connected || !waitForSceneSave) return currentTaskSettings;
+    preparingPdf.current = signal;
+    try {
+      const snapshot = await waitForSceneSave("pdf", signal);
+      if (signal.aborted) throw new DOMException("已取消", "AbortError");
+      const task = taskSettings(snapshot || context);
+      if (previousVisualSignature.current !== task.visualSignature) {
+        previousVisualSignature.current = task.visualSignature;
+        invalidateVisualBlocks();
+      }
+      return task;
+    } finally {
+      if (preparingPdf.current === signal) preparingPdf.current = null;
+    }
+  };
+  const beforeDocumentRecognition = (selection, task) => {
+    const { context, config } = task;
+    const service = context.services?.find(
+      (api) => api.apiSlug === selection.apiSlug
+    );
+    if (
+      selection.capability === "parseImage" &&
+      requiresStructuredImageHost(
+        context,
+        service,
+        config.vlmPromptSlug || service?.vlmPromptSlug
+      )
+    )
+      throw new Error(
+        i18n("file_visual_upgrade_required", "请升级扩展后使用结构化视觉解析")
+      );
+  };
   const parse = async (
     reset = false,
     retryRegion,
-    regions = layoutComplete ? layoutRegions : {}
+    regions = layoutComplete ? layoutRegions : {},
+    prepared,
+    pageRange
   ) => {
     if (!pdf || busy) return;
-    if (config.parseMode === "smart") {
-      if (!connected || !capabilities.includes("doc")) {
-        setError("Smart 需要支持 DOC 的新版扩展；可切换 Fast。");
-        return;
-      }
-      if (!effectiveHasLayoutService && !Object.keys(regions).length) {
-        setError(
-          i18n
-            ? i18n(
-                "layout_service_empty",
-                "未配置界面分析服务（请在服务配置中添加）"
-              )
-            : "未配置界面分析服务（请在服务配置中添加）"
-        );
-        return;
-      }
-    }
-    const savedTranslations = blocksRef.current;
-    if (reset) {
-      const previous = resultRef.current;
-      resultRef.current = previous
-        ? {
-            ...previous,
-            pageBlocks: [],
-            completedPages: [],
-            warnings: [],
-            blocks: [],
-            complete: false,
-            cache: previous.cache,
-          }
-        : null;
-      publishBlocks([]);
-      setResult(null);
-    }
     const version = ++operation.current,
       abort = new AbortController();
     abortRef.current = abort;
@@ -647,27 +867,65 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     setError("");
     setMissing("");
     setNotice("");
-    enqueueTranslation.current?.(resultRef.current);
     try {
-      const targetLayoutModel =
-        effectiveLayoutApi?.modelRef || config.layoutModel;
-      const targetLayoutDevice =
-        effectiveLayoutApi?.device || config.layoutDevice;
+      const task = prepared || (await preparePdf(abort.signal));
+      if (abort.signal.aborted) return;
+      const { config, context, layoutApi, hasLayout, visualSignature } = task;
+      if (config.parseMode === "smart") {
+        if (!connected || !capabilities.includes("doc")) {
+          setError("Smart 需要支持 DOC 的新版扩展；可切换 Fast。");
+          return;
+        }
+        if (!hasLayout && !Object.keys(regions).length) {
+          setError(
+            i18n
+              ? i18n(
+                  "layout_service_empty",
+                  "未配置界面分析服务（请在服务配置中添加）"
+                )
+              : "未配置界面分析服务（请在服务配置中添加）"
+          );
+          return;
+        }
+      }
+      const savedTranslations = blocksRef.current;
+      if (reset) {
+        const previous = resultRef.current;
+        resultRef.current = previous
+          ? {
+              ...previous,
+              pageBlocks: [],
+              completedPages: [],
+              warnings: [],
+              blocks: [],
+              complete: false,
+              cache: previous.cache,
+            }
+          : null;
+        publishBlocks([]);
+        setResult(null);
+      }
+      enqueueTranslation.current?.(resultRef.current);
       const next = await parsePdfDocument(pdf, {
         ...config,
         mode: config.parseMode,
-        layoutModel: targetLayoutModel,
-        layoutServiceId: effectiveLayoutApi?.apiSlug || config.layoutApiSlug,
-        layoutDevice: targetLayoutDevice,
+        layoutModel: layoutApi?.modelRef || config.layoutModel,
+        layoutServiceId: layoutApi?.apiSlug || config.layoutApiSlug,
+        layoutDevice: layoutApi?.device || config.layoutDevice,
         enableJev: config.enableJev === "true",
         client,
         models: context.models,
         services: context.services,
+        beforeDocumentRecognition: async (selection) =>
+          beforeDocumentRecognition(selection, task),
+        visualSignature,
         signal: abort.signal,
         previous: resultRef.current,
         retryRegion,
         cacheMode: ignoreCache ? "refresh" : undefined,
         layoutRegions: regions,
+        pageRange,
+        pageStore: pageStore.current,
         onProgress: (p, partial) => {
           if (
             mounted.current &&
@@ -695,7 +953,9 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
           retainTranslations(next, [...blocksRef.current, ...savedTranslations])
         );
         if (next?.layoutRegions && Object.keys(next.layoutRegions).length) {
-          setLayoutComplete(true);
+          setLayoutComplete(
+            Object.keys(next.layoutRegions).length === pdf.numPages
+          );
           setLayoutRegions((prev) => {
             const merged = { ...next.layoutRegions };
             for (const [pNo, regs] of Object.entries(prev)) {
@@ -714,7 +974,9 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
           !automaticRun.current &&
           !translationRun.current &&
           !blocksRef.current.some(
-            (block) => block.status === "done" && block.targetRaw !== undefined
+            (block) =>
+              block.status === "done" &&
+              (block.targetRaw !== undefined || block.storedTranslation)
           )
         )
           setMode("source");
@@ -733,7 +995,12 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       }
     }
   };
-  const translate = async (onlyId, parsedResult, automatic = false) => {
+  const translate = async (
+    onlyId,
+    parsedResult,
+    automatic = false,
+    task = currentTaskSettings
+  ) => {
     if (
       !connected ||
       translationRun.current ||
@@ -741,12 +1008,14 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       ["opening", "detecting"].includes(phase)
     )
       return;
+    const { config, settingsKey } = task;
     const current = parsedResult || resultRef.current;
     const requested = typeof onlyId === "string" ? [onlyId] : onlyId;
     const targetBlocks = (parsedResult?.blocks || blocksRef.current)
       .filter(
         (block) =>
           readyBlock(block, current) &&
+          !reusableVisual(block, task) &&
           (!Array.isArray(requested) || requested.includes(block.id)) &&
           isTranslatableBlock(block) &&
           (ignoreCache ||
@@ -759,46 +1028,45 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       abort = new AbortController(),
       run = { abort };
     translationRun.current = run;
+    const translatedById = new Map(
+      targetBlocks.map((block) => [block.id, block])
+    );
     const valid = () =>
       mounted.current &&
       operation.current === version &&
       translationRun.current === run &&
       !abort.signal.aborted;
+    const awaitingWrite = new Set();
     const publish = () => {
-      if (!valid()) return;
       publishBlocks(
         blocksRef.current.map((block) => {
-          const translated = targetBlocks.find(
-            (item) => item.id === block.id && item.raw === block.raw
-          );
-          return translated
-            ? {
-                ...block,
-                status: translated.status,
-                targetRaw: translated.targetRaw,
-                bilingualRaw: translated.bilingualRaw,
-                targetAst: translated.targetAst,
-                bilingualAst: translated.bilingualAst,
-                translationKey: translated.translationKey,
-                error: translated.error,
-                bilingualVersion: translated.bilingualVersion,
-                translationRepairRequired: translated.translationRepairRequired,
-              }
+          const translated = translatedById.get(block.id);
+          return translated &&
+            !awaitingWrite.has(translated.id) &&
+            translated.raw === block.raw &&
+            JSON.stringify(translated.visualResult) ===
+              JSON.stringify(block.visualResult)
+            ? applyPdfTranslation(block, translated)
             : block;
         })
       );
     };
+    let previewTimer;
     setTranslationBusy(true);
     if (!automatic) setError("");
     setMode("bilingual");
     try {
       for (const block of targetBlocks) {
-        if (block.translationKey !== settingsKey) {
+        if (
+          !reusableVisual(block, task) &&
+          block.translationKey !== settingsKey
+        ) {
           block.status = "idle";
           delete block.targetRaw;
           delete block.bilingualRaw;
           delete block.targetAst;
           delete block.bilingualAst;
+          delete block.storedTranslation;
         }
         block.translationKey = settingsKey;
       }
@@ -812,7 +1080,7 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       );
       if (ignoreCache)
         targetBlocks.forEach((block) => {
-          block.status = "idle";
+          if (!reusableVisual(block, task)) block.status = "idle";
         });
       await translateDocumentBlocks(
         targetBlocks,
@@ -827,43 +1095,85 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
             pieces.push(text.slice(start, end));
             start = end;
           }
-          const translated = await runTranslationTasks(
-            pieces.map((piece) => async (signal) => {
-              const out = await client.request(
-                "translateText",
-                {
-                  text: piece,
-                  kind,
-                  ...((ignoreCache || failedIds.has(block?.id)) && {
-                    cacheMode: "refresh",
-                  }),
-                  scene: {
-                    fromLang: config.fromLang,
-                    toLang: config.toLang,
-                    apiSlug: config.apiSlug,
-                    promptSlug: config.promptSlug,
-                    textStyle: config.textStyle,
-                  },
-                },
-                { signal }
+          const translated = await runBoundedTranslationTasks(
+            indexedTranslationTasks(pieces, async (piece, _, signal) => {
+              const out = await requestTranslation(
+                () =>
+                  client.request(
+                    "translateText",
+                    {
+                      text: piece,
+                      kind,
+                      ...((ignoreCache || failedIds.has(block?.id)) && {
+                        cacheMode: "refresh",
+                      }),
+                      scene: {
+                        fromLang: config.fromLang,
+                        toLang: config.toLang,
+                        apiSlug: config.apiSlug,
+                        promptSlug: config.promptSlug,
+                        textStyle: config.textStyle,
+                      },
+                    },
+                    { signal }
+                  ),
+                signal
               );
               return out.text;
             }),
-            signal
+            signal,
+            { concurrency: 4 }
           );
           return translated.join("");
         },
         abort.signal,
-        (done, total) => {
-          if (valid()) {
-            publish();
-            setTranslationProgress({ done, total });
+        async (done, total, block) => {
+          if (!valid()) return;
+          const store = pageStore.current;
+          if (
+            store &&
+            block?.status === "done" &&
+            block.targetRaw !== undefined
+          ) {
+            const key = `translation:${crypto.randomUUID()}`;
+            const { targetRaw, bilingualRaw, targetAst, bilingualAst } = block;
+            awaitingWrite.add(block.id);
+            try {
+              await store.put(key, {
+                targetRaw,
+                bilingualRaw,
+                targetAst,
+                bilingualAst,
+              });
+            } catch (error) {
+              block.status = "idle";
+              if (automaticRun.current) automaticRun.current.cancelled = true;
+              if (valid()) setError(error.message);
+              abort.abort();
+              throw error;
+            } finally {
+              awaitingWrite.delete(block.id);
+            }
+            block.storedTranslation = key;
+            delete block.targetRaw;
+            delete block.bilingualRaw;
+            delete block.targetAst;
+            delete block.bilingualAst;
           }
+          if (!valid()) return;
+          clearTimeout(previewTimer);
+          previewTimer = setTimeout(() => {
+            if (valid()) {
+              publish();
+              setTranslationProgress({ done, total });
+            }
+          }, 60);
         }
       );
     } catch (e) {
       if (valid()) setError(e.message);
     } finally {
+      clearTimeout(previewTimer);
       if (
         mounted.current &&
         operation.current === version &&
@@ -873,30 +1183,7 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
           targetBlocks.forEach((block) => {
             if (block.status === "busy") block.status = "idle";
           });
-        // Cancellation preserves successful blocks but suppresses delayed request results.
-        if (!abort.signal.aborted)
-          publishBlocks(
-            blocksRef.current.map((block) => {
-              const translated = targetBlocks.find(
-                (item) => item.id === block.id && item.raw === block.raw
-              );
-              return translated
-                ? {
-                    ...block,
-                    status: translated.status,
-                    targetRaw: translated.targetRaw,
-                    bilingualRaw: translated.bilingualRaw,
-                    targetAst: translated.targetAst,
-                    bilingualAst: translated.bilingualAst,
-                    translationKey: translated.translationKey,
-                    error: translated.error,
-                    bilingualVersion: translated.bilingualVersion,
-                    translationRepairRequired:
-                      translated.translationRepairRequired,
-                  }
-                : block;
-            })
-          );
+        publish();
         translationRun.current = null;
         setTranslationBusy(false);
         setTranslationProgress(null);
@@ -919,6 +1206,9 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       total: 1,
     });
     try {
+      const task = await preparePdf(abort.signal);
+      if (abort.signal.aborted) return;
+      const { config, visualSignature } = task;
       const fragment = block.fragments[0],
         page = await pdf.getPage(fragment.page),
         blob = await renderPdfRegion(page, fragment.bbox, abort.signal, 2);
@@ -927,7 +1217,10 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
         config.recognitionService,
         config.visionServiceSlug
       );
+      beforeDocumentRecognition(selection, task);
+      if (abort.signal.aborted) return;
       const response = await client.recognize(blob, selection, abort.signal, {
+        kind: "pdf",
         taskMode: "doc",
         promptSlug: config.vlmPromptSlug,
         cacheMode: ignoreCache ? "refresh" : undefined,
@@ -953,7 +1246,11 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
         mounted.current &&
         operation.current === version
       ) {
-        if (!response.text?.trim()) throw new Error("图中文字识别结果为空");
+        if (
+          !response.text?.trim() &&
+          !response.items?.some((item) => item.translation?.trim())
+        )
+          throw new Error("图中文字识别结果为空");
         const located =
           selection.capability === "recognizeText"
             ? documentOcrBlocks(
@@ -964,11 +1261,23 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
               )
             : null;
         const associated = (
-          located ||
-          parseDocumentMarkdown(response.text, `${block.id}-recognized`)
+          response.items?.length &&
+          (response.translation ||
+            response.items.some(
+              (item) => item.regionPoly || item.translation || item.error
+            ))
+            ? visualDocumentBlocks(response, {
+                id: `${block.id}-recognized`,
+                page: fragment.page,
+                bbox: fragment.bbox,
+                sourceFallback: block.raw,
+                fingerprint: visualSignature,
+              })
+            : located ||
+              parseDocumentMarkdown(response.text, `${block.id}-recognized`)
         ).map((b) => ({
           ...b,
-          fragments: located ? b.fragments : block.fragments,
+          fragments: b.visualResult || located ? b.fragments : block.fragments,
           associatedImageId: block.id,
         }));
         setBlocks((prev) =>
@@ -991,21 +1300,49 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       }
     }
   };
-  const scrollPdf = useCallback((fragment) => {
-    const container = pdfScroll.current,
-      element = container?.querySelector(`[data-pdf-page="${fragment.page}"]`);
-    if (!element) return;
-    const scale = pdfPageScale(element);
-    container.scrollTo({
-      top: element.offsetTop + fragment.bbox[1] * scale - 40,
-    });
-    setPageNumber(fragment.page);
-  }, []);
-  const scrollMd = useCallback((id) => {
-    const container = mdScroll.current,
-      element = container?.querySelector(`[data-document-block="${id}"]`);
-    if (element) container.scrollTo({ top: element.offsetTop - 12 });
-  }, []);
+  const scrollPdf = useCallback(
+    (fragment) => {
+      const container = pdfScroll.current,
+        element = container?.querySelector(
+          `[data-pdf-page="${fragment.page}"]`
+        );
+      if (!element) {
+        pendingPageJump.current = fragment;
+        jumpPageWindow(fragment.page - 1);
+        setPageNumber(fragment.page);
+        return;
+      }
+      const scale = pdfPageScale(element);
+      container.scrollTo({
+        top: element.offsetTop + fragment.bbox[1] * scale - 40,
+      });
+      setPageNumber(fragment.page);
+    },
+    [jumpPageWindow]
+  );
+  useLayoutEffect(() => {
+    const fragment = pendingPageJump.current;
+    if (
+      !fragment ||
+      fragment.page - 1 < pageWindow.start ||
+      fragment.page - 1 >= pageWindow.end
+    )
+      return;
+    pendingPageJump.current = null;
+    scrollPdf(fragment);
+  }, [pageWindow.start, pageWindow.end, scrollPdf]);
+  const scrollMd = useCallback(
+    (id) => {
+      const container = mdScroll.current,
+        element = container?.querySelector(`[data-document-block="${id}"]`);
+      if (element) container.scrollTo({ top: element.offsetTop - 12 });
+      else {
+        const index = blocksRef.current.findIndex((block) => block.id === id);
+        if (index >= 0) jumpBlockWindow(index);
+      }
+    },
+    [jumpBlockWindow]
+  );
   const highlight = sourceFragments(
     blocks.find((block) => block.id === (locatedBlock?.id || hoverBlock)),
     locatedBlock ? locatedBlock.sourceIds : hoverSources
@@ -1156,6 +1493,9 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     });
   };
   const download = async (format) => {
+    downloadTask.current?.abort();
+    const abort = new AbortController();
+    downloadTask.current = abort;
     try {
       setError("");
       await exportDocument(
@@ -1164,16 +1504,23 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
         warnings,
         result?.assets,
         file.name.replace(/\.[^.]+$/, ""),
-        format
+        format,
+        {
+          loadTranslation: pageStore.current?.get,
+          loadAsset: pageStore.current?.get,
+          signal: abort.signal,
+        }
       );
     } catch (e) {
-      setError(e.message);
+      if (!abort.signal.aborted) setError(e.message);
+    } finally {
+      if (downloadTask.current === abort) downloadTask.current = null;
     }
   };
 
-  const detectLayout = async () => {
+  const detectLayout = async (task = currentTaskSettings) => {
     if (!pdf || busy) return;
-    if (!effectiveHasLayoutService) {
+    if (!task.hasLayout) {
       setError(
         i18n
           ? i18n(
@@ -1216,15 +1563,12 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     setMissing("");
     setNotice("");
     try {
-      const targetLayoutModel =
-        effectiveLayoutApi?.modelRef || config.layoutModel;
-      const targetLayoutDevice =
-        effectiveLayoutApi?.device || config.layoutDevice;
+      const { config, context, layoutApi } = task;
       const regions = await detectPdfLayout(pdf, {
         ...config,
-        layoutModel: targetLayoutModel,
-        layoutServiceId: effectiveLayoutApi?.apiSlug || config.layoutApiSlug,
-        layoutDevice: targetLayoutDevice,
+        layoutModel: layoutApi?.modelRef || config.layoutModel,
+        layoutServiceId: layoutApi?.apiSlug || config.layoutApiSlug,
+        layoutDevice: layoutApi?.device || config.layoutDevice,
         client,
         models: context.models,
         services: context.services,
@@ -1310,9 +1654,12 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       promise: Promise.resolve(),
       pumping: false,
     };
+    const preparation = new AbortController();
+    abortRef.current = preparation;
     automaticRun.current = run;
+    setMode("bilingual");
     setAutomaticBusy(true);
-    const pump = () => {
+    const pump = (task) => {
       if (run.pumping || run.cancelled || automaticRun.current !== run)
         return run.promise;
       run.pumping = true;
@@ -1321,7 +1668,7 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
           const candidates = blocksRef.current.filter(
             (block) =>
               !block.translationRepairRequired &&
-              pendingTranslation(block) &&
+              pendingTranslation(block, task) &&
               !run.attempted.has(`${block.id}\0${block.raw}`)
           );
           if (!candidates.length) break;
@@ -1335,7 +1682,8 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
           await translate(
             batch.map((block) => block.id),
             undefined,
-            true
+            true,
+            task
           );
         }
       })().finally(() => {
@@ -1343,21 +1691,19 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
       });
       return run.promise;
     };
-    enqueueTranslation.current = pump;
     try {
-      let currentRegions = layoutRegions;
-      if (config.parseMode === "smart" && (!layoutComplete || ignoreCache)) {
-        if (!effectiveHasLayoutService) {
-          setError(
-            i18n?.(
-              "layout_service_empty",
-              "未配置界面分析服务（请在服务配置中添加）"
-            ) || "未配置界面分析服务（请在服务配置中添加）"
-          );
-          return;
-        }
-        currentRegions = await detectLayout();
-        if (!currentRegions || run.cancelled) return;
+      const task = await preparePdf(preparation.signal);
+      if (run.cancelled || preparation.signal.aborted) return;
+      const { config, context, visualSignature } = task;
+      enqueueTranslation.current = () => pump(task);
+      if (config.parseMode === "smart" && !layoutComplete && !task.hasLayout) {
+        setError(
+          i18n?.(
+            "layout_service_empty",
+            "未配置界面分析服务（请在服务配置中添加）"
+          ) || "未配置界面分析服务（请在服务配置中添加）"
+        );
+        return;
       }
       const currentResult = resultRef.current;
       if (
@@ -1365,11 +1711,23 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
         !currentResult?.complete ||
         (isPdf &&
           currentResult.recognitionKey !==
-            documentRecognitionKey({ ...config, services: context.services }))
+            documentRecognitionKey({
+              ...config,
+              services: context.services,
+              visualSignature,
+            }))
       )
-        await parse(ignoreCache, undefined, currentRegions);
-      if (!run.cancelled) await pump();
+        await parse(
+          ignoreCache,
+          undefined,
+          ignoreCache ? {} : layoutRegions,
+          task
+        );
+      if (!run.cancelled) await pump(task);
       await run.promise;
+    } catch (error) {
+      if (mounted.current && automaticRun.current === run && !run.cancelled)
+        setError(error.message);
     } finally {
       if (automaticRun.current === run) {
         automaticRun.current = null;
@@ -1381,13 +1739,28 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
 
   const parseAndTranslate = oneClickTranslate;
 
-  const translateCurrentPage = () => {
-    const pageBlocks = blocksRef.current.filter(
-      (b) =>
-        pendingTranslation(b) && b.fragments?.some((f) => f.page === pageNumber)
-    );
+  const translateCurrentPage = async () => {
+    if (!pdf || busy) return;
+    const targetPage = pageNumber;
+    const ready = () =>
+      blocksRef.current.filter(
+        (b) =>
+          pendingTranslation(b) &&
+          b.fragments?.some((f) => f.page === targetPage)
+      );
+    if (
+      !resultRef.current?.complete &&
+      !resultRef.current?.completedPages?.includes(targetPage)
+    ) {
+      const parsed = await parse(false, undefined, layoutRegions, undefined, [
+        Math.max(1, targetPage - 1),
+        Math.min(pdf.numPages, targetPage + 1),
+      ]);
+      if (!parsed) return;
+    }
+    const pageBlocks = ready();
     if (!pageBlocks.length) {
-      setNotice(`第 ${pageNumber} 页暂无可翻译的文本段落`);
+      setNotice(`第 ${targetPage} 页暂无可翻译的文本段落`);
       return;
     }
     translate(pageBlocks.map((b) => b.id));
@@ -1561,7 +1934,12 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
     </Card>
   );
   return (
-    <Box className="kt-pdf-workspace">
+    // 独立入口不挂 .kt-m3-root：工作区根须自带 --kt-pri 绑定（随主题主色），
+    // 否则 PdfWorkspace.css 的 var(--kt-pri)（识别指示器等）走继承回退脱钩。
+    <Box
+      className="kt-pdf-workspace"
+      sx={{ "--kt-pri": (theme) => theme.palette.primary.main }}
+    >
       {!fullscreen && error && (
         <ReaderAlert
           severity="error"
@@ -1576,10 +1954,15 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
           severity="warning"
           sx={{ mb: 1.5 }}
           action={
-            <Button onClick={() => openSettings("local-ai")}>安装模型</Button>
+            context.features?.localAi !== false && (
+              <Button onClick={() => openSettings("local-ai")}>安装模型</Button>
+            )
           }
         >
-          缺少 {missing}。安装后继续，或明确切换 Fast。
+          缺少 {missing}。
+          {context.features?.localAi === false
+            ? "请选择可用的版面服务，或切换 Fast。"
+            : "安装后继续，或明确切换 Fast。"}
         </ReaderAlert>
       )}
       <Box
@@ -1835,35 +2218,70 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
               }}
               tabIndex={0}
             >
-              {pdf ? (
-                Array.from({ length: pdf.numPages }, (_, i) => (
-                  <PdfPage
-                    key={i}
-                    pdf={pdf}
-                    number={i + 1}
-                    width={pageWidth}
-                    zoom={zoom}
-                    scrollRoot={pdfScroll.current}
-                    highlight={highlight}
-                    regions={layoutRegions[i + 1]}
-                    showLayout={showLayoutAreas}
-                    onToggleRegion={busy ? undefined : toggleRegion}
-                    disabled={busy}
-                    recognizingRegionId={
-                      phase === "parsing" &&
-                      progress?.startedAt &&
-                      progress?.page === i + 1
-                        ? progress.regionId
-                        : null
-                    }
-                    i18n={i18n}
+              <div ref={pdfList} style={{ overflowAnchor: "none" }}>
+                {largePdf && (
+                  <div
+                    aria-hidden="true"
+                    style={{ height: pageWindow.before }}
                   />
-                ))
-              ) : (
-                <Typography p={3}>
-                  {phase === "opening" ? "正在读取 PDF…" : "未能读取 PDF"}
-                </Typography>
-              )}
+                )}
+                {pdf ? (
+                  Array.from(
+                    {
+                      length: largePdf
+                        ? pageWindow.end - pageWindow.start
+                        : pdf.numPages,
+                    },
+                    (_, offset) => {
+                      const i = largePdf ? pageWindow.start + offset : offset;
+                      const page = (
+                        <PdfPage
+                          key={i}
+                          pdf={pdf}
+                          number={i + 1}
+                          width={pageWidth}
+                          zoom={zoom}
+                          scrollRoot={pdfScroll.current}
+                          highlight={highlight}
+                          regions={layoutRegions[i + 1]}
+                          showLayout={showLayoutAreas}
+                          onToggleRegion={busy ? undefined : toggleRegion}
+                          disabled={busy}
+                          recognizingRegionId={
+                            phase === "parsing" &&
+                            progress?.startedAt &&
+                            progress?.page === i + 1
+                              ? progress.regionId
+                              : null
+                          }
+                          i18n={i18n}
+                        />
+                      );
+                      return largePdf ? (
+                        <MeasuredPdfItem
+                          key={i}
+                          index={i}
+                          measure={pageWindow.measure}
+                        >
+                          {page}
+                        </MeasuredPdfItem>
+                      ) : (
+                        page
+                      );
+                    }
+                  )
+                ) : (
+                  <Typography p={3}>
+                    {phase === "opening" ? "正在读取 PDF…" : "未能读取 PDF"}
+                  </Typography>
+                )}
+                {largePdf && (
+                  <div
+                    aria-hidden="true"
+                    style={{ height: pageWindow.after }}
+                  />
+                )}
+              </div>
             </div>
           </Card>
         )}
@@ -1969,7 +2387,10 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
               size="small"
               variant="outlined"
               color="primary"
-              disabled={!canTranslate}
+              disabled={
+                !canTranslate &&
+                !(isPdf && pdf && connected && !busy && !result?.complete)
+              }
               onClick={translateCurrentPage}
               sx={{
                 height: 28,
@@ -2073,154 +2494,195 @@ const PdfWorkspace = forwardRef(function PdfWorkspace(
             }}
             tabIndex={0}
           >
-            {!blocks.length ? (
-              <Box p={3}>
-                <Typography color="text.secondary">
-                  PDF 原文已保留在中栏。解析后，Markdown 将显示在这里。
-                </Typography>
-                <Button disabled={busy || !pdf} onClick={() => parse()}>
-                  解析为 Markdown
-                </Button>
-              </Box>
-            ) : view === "source" ? (
-              <pre className="kt-pdf-source">
-                {blocks.map((block) => (
-                  <span
-                    key={block.id}
-                    data-document-block={block.id}
-                    style={{ display: "block" }}
-                  >
-                    {blockMarkdown(block, mode) + "\n\n"}
-                    {(block.formulaDiagnostics || [])
-                      .filter((diagnostic) => diagnostic.error)
-                      .map(
-                        (diagnostic) =>
-                          `公式识别原始输出 (${diagnostic.regionId}):\n${diagnostic.output || "（空结果）"}\n${diagnostic.error}\n\n`
-                      )
-                      .join("")}
-                  </span>
-                ))}
-                {documentMarkdown([], mode, warnings)}
-              </pre>
-            ) : (
-              blocks.map((block) => (
-                <section
-                  key={block.id}
-                  data-document-block={block.id}
-                  className={`kt-pdf-block${touchBlock === block.id ? " kt-pdf-block-active" : ""}`}
-                  tabIndex={
-                    isPdf && sourceFragments(block).length ? 0 : undefined
-                  }
-                  onMouseOver={(event) =>
-                    isPdf && activateBlock(block, event.target)
-                  }
-                  onMouseLeave={() =>
-                    setHoverBlock((current) =>
-                      current === block.id ? null : current
-                    )
-                  }
-                  onFocus={(event) =>
-                    isPdf && activateBlock(block, event.target)
-                  }
-                  onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget))
-                      setHoverBlock((current) =>
-                        current === block.id ? null : current
-                      );
-                  }}
-                  onPointerDown={(event) => {
-                    if (isPdf && event.pointerType === "touch") {
-                      setTouchBlock(block.id);
-                      activateBlock(block, event.target);
-                    }
-                  }}
-                  onKeyDown={(event) => {
-                    if (
-                      event.key === "Enter" &&
-                      (event.target === event.currentTarget ||
-                        hoveredSources(block, event.target).length)
-                    ) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      locate(
-                        block,
-                        undefined,
-                        hoveredSources(block, event.target)
-                      );
-                    }
-                  }}
-                >
-                  <div
-                    onErrorCapture={(event) => {
-                      const image = event.target;
-                      if (!isPdf || image.tagName !== "IMG") return;
-                      const path = image.getAttribute("data-document-asset"),
-                        oldUrl = image.getAttribute("src");
-                      if (!path) return;
-                      const url = assetPreview.current.retry(path, oldUrl);
-                      if (url) {
-                        image.setAttribute("src", url);
-                        URL.revokeObjectURL(oldUrl);
-                      }
-                      updateAssetPreview((version) => version + 1);
-                    }}
-                    dangerouslySetInnerHTML={{
-                      __html: renderDocumentBlock(
-                        block,
-                        mode,
-                        blocks,
-                        [],
-                        isPdf ? assetPreview.current.urls() : undefined,
-                        i18n?.("pdf_asset_failed", "图片资源加载失败") ||
-                          "图片资源加载失败"
-                      ),
-                    }}
-                  />
-                  {isPdf && (
-                    <SourceToolbar
-                      block={block}
-                      sourceIds={
-                        locatedBlock?.id === block.id
-                          ? locatedBlock.sourceIds
-                          : hoverBlock === block.id
-                            ? hoverSources
-                            : undefined
-                      }
-                      busy={busy}
-                      connected={connected}
-                      locate={locate}
-                      recognizeImage={recognizeImage}
-                      i18n={i18n}
-                    />
-                  )}
-                  {mode !== "source" &&
-                    isTranslatableBlock(block) &&
-                    block.status !== "done" && (
-                      <Typography
-                        variant="caption"
-                        color={
-                          block.status === "error" ? "error" : "text.secondary"
-                        }
+            <div ref={mdList} style={{ overflowAnchor: "none" }}>
+              {largeBlocks && (
+                <div
+                  aria-hidden="true"
+                  style={{ height: blockWindow.before }}
+                />
+              )}
+              {!blocks.length ? (
+                <Box p={3}>
+                  <Typography color="text.secondary">
+                    PDF 原文已保留在中栏。解析后，Markdown 将显示在这里。
+                  </Typography>
+                  <Button disabled={busy || !pdf} onClick={() => parse()}>
+                    解析为 Markdown
+                  </Button>
+                </Box>
+              ) : view === "source" ? (
+                <pre className="kt-pdf-source">
+                  {shownBlocks.map((block, index) => {
+                    const content = (
+                      <span
+                        key={block.id}
+                        data-document-block={block.id}
+                        style={{ display: "block" }}
                       >
-                        {block.status === "error"
-                          ? `失败：${block.error}`
-                          : block.status === "busy"
-                            ? "翻译中…"
-                            : "尚未完成翻译"}
-                        {block.status === "error" && (
-                          <Button
-                            size="small"
-                            disabled={busy || !connected}
-                            onClick={() => translate(block.id)}
+                        {blockMarkdown(block, mode) + "\n\n"}
+                        {(block.formulaDiagnostics || [])
+                          .filter((diagnostic) => diagnostic.error)
+                          .map(
+                            (diagnostic) =>
+                              `公式识别原始输出 (${diagnostic.regionId}):\n${diagnostic.output || "（空结果）"}\n${diagnostic.error}\n\n`
+                          )
+                          .join("")}
+                      </span>
+                    );
+                    return largeBlocks ? (
+                      <MeasuredPdfItem
+                        key={block.id}
+                        index={blockWindow.start + index}
+                        measure={blockWindow.measure}
+                      >
+                        {content}
+                      </MeasuredPdfItem>
+                    ) : (
+                      content
+                    );
+                  })}
+                  {documentMarkdown([], mode, warnings)}
+                </pre>
+              ) : (
+                shownBlocks.map((block, index) => {
+                  const content = (
+                    <section
+                      key={block.id}
+                      data-document-block={block.id}
+                      className={`kt-pdf-block${touchBlock === block.id ? " kt-pdf-block-active" : ""}`}
+                      tabIndex={
+                        isPdf && sourceFragments(block).length ? 0 : undefined
+                      }
+                      onMouseOver={(event) =>
+                        isPdf && activateBlock(block, event.target)
+                      }
+                      onMouseLeave={() =>
+                        setHoverBlock((current) =>
+                          current === block.id ? null : current
+                        )
+                      }
+                      onFocus={(event) =>
+                        isPdf && activateBlock(block, event.target)
+                      }
+                      onBlur={(event) => {
+                        if (!event.currentTarget.contains(event.relatedTarget))
+                          setHoverBlock((current) =>
+                            current === block.id ? null : current
+                          );
+                      }}
+                      onPointerDown={(event) => {
+                        if (isPdf && event.pointerType === "touch") {
+                          setTouchBlock(block.id);
+                          activateBlock(block, event.target);
+                        }
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter" &&
+                          (event.target === event.currentTarget ||
+                            hoveredSources(block, event.target).length)
+                        ) {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          locate(
+                            block,
+                            undefined,
+                            hoveredSources(block, event.target)
+                          );
+                        }
+                      }}
+                    >
+                      <div
+                        onErrorCapture={(event) => {
+                          const image = event.target;
+                          if (!isPdf || image.tagName !== "IMG") return;
+                          const path = image.getAttribute(
+                              "data-document-asset"
+                            ),
+                            oldUrl = image.getAttribute("src");
+                          if (!path) return;
+                          const url = assetPreview.current.retry(path, oldUrl);
+                          if (url) {
+                            image.setAttribute("src", url);
+                            URL.revokeObjectURL(oldUrl);
+                          }
+                          updateAssetPreview((version) => version + 1);
+                        }}
+                        dangerouslySetInnerHTML={{
+                          __html: renderDocumentBlock(
+                            block,
+                            mode,
+                            blocks,
+                            [],
+                            isPdf ? assetPreview.current.urls() : undefined,
+                            i18n?.("pdf_asset_failed", "图片资源加载失败") ||
+                              "图片资源加载失败"
+                          ),
+                        }}
+                      />
+                      {isPdf && (
+                        <SourceToolbar
+                          block={block}
+                          sourceIds={
+                            locatedBlock?.id === block.id
+                              ? locatedBlock.sourceIds
+                              : hoverBlock === block.id
+                                ? hoverSources
+                                : undefined
+                          }
+                          busy={busy}
+                          connected={connected}
+                          locate={locate}
+                          recognizeImage={recognizeImage}
+                          i18n={i18n}
+                        />
+                      )}
+                      {mode !== "source" &&
+                        isTranslatableBlock(block) &&
+                        block.status !== "done" && (
+                          <Typography
+                            variant="caption"
+                            color={
+                              block.status === "error"
+                                ? "error"
+                                : "text.secondary"
+                            }
                           >
-                            重试此块
-                          </Button>
+                            {block.status === "error"
+                              ? `失败：${block.error}`
+                              : block.status === "busy"
+                                ? "翻译中…"
+                                : "尚未完成翻译"}
+                            {block.status === "error" && (
+                              <Button
+                                size="small"
+                                disabled={busy || !connected}
+                                onClick={() => translate(block.id)}
+                              >
+                                重试此块
+                              </Button>
+                            )}
+                          </Typography>
                         )}
-                      </Typography>
-                    )}
-                </section>
-              ))
-            )}
+                    </section>
+                  );
+                  return largeBlocks ? (
+                    <MeasuredPdfItem
+                      key={block.id}
+                      index={blockWindow.start + index}
+                      measure={blockWindow.measure}
+                    >
+                      {content}
+                    </MeasuredPdfItem>
+                  ) : (
+                    content
+                  );
+                })
+              )}
+              {largeBlocks && (
+                <div aria-hidden="true" style={{ height: blockWindow.after }} />
+              )}
+            </div>
           </div>
         </Card>
       </Box>

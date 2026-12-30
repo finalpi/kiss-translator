@@ -4,7 +4,11 @@ import { subscribeStorageInvalidation } from "../libs/storageEvents";
 jest.mock("../libs/storageEvents", () => ({
   subscribeStorageInvalidation: jest.fn(),
 }));
-import { apiSubtitle, apiSummarizeContext } from "../apis/index.js";
+import {
+  apiSubtitle,
+  apiSummarizeContext,
+  apiSummarizeContextAndVideo,
+} from "../apis/index.js";
 import { YouTubeCaptionProvider } from "./YouTubeCaptionProvider.js";
 import { eventsToSubtitles } from "./youtubeAiSegmentation.js";
 import { prepareTimedTextEvents } from "./youtubeSubtitleProcessing.js";
@@ -37,7 +41,9 @@ jest.mock("./captionCache", () => ({
 }));
 
 const mockAcquire = jest.fn();
+const mockSnapshotRequest = jest.fn();
 const mockUiOptions = [];
+const mockUiInstances = [];
 const mockProviders = [];
 const mockCancel = jest.fn();
 let mockCapture;
@@ -46,6 +52,7 @@ let mockSnapshotReady = true;
 const mockAsrControllers = [];
 let mockDelayAsr = false;
 let mockAsrSupported = true;
+let mockAsrService = { apiSlug: "asr" };
 let mockRealUi = false;
 jest.mock("./asr/controller", () => ({
   get youtubeAsrSupported() {
@@ -57,7 +64,7 @@ jest.mock("./asr/controller", () => ({
       this.active = false;
       mockAsrControllers.push(this);
     }
-    service = () => ({ apiSlug: "asr" });
+    service = () => mockAsrService;
     start = jest.fn(() => {
       this.active = true;
       if (mockDelayAsr) {
@@ -100,13 +107,7 @@ jest.mock("./youtubeAcquisition", () => ({
     constructor(onCapture) {
       mockCapture = onCapture;
     }
-    request = jest.fn(async () => ({
-      videoId: new URL(global.location.href).searchParams.get("v"),
-      selectedTrack: mockTrack,
-      captionTracks: mockTrack ? [mockTrack] : [],
-      isAd: mockIsAd,
-      ready: mockSnapshotReady,
-    }));
+    request = mockSnapshotRequest;
     clear = jest.fn();
     dispose = jest.fn();
   },
@@ -144,10 +145,14 @@ jest.mock("../config", () => ({
 jest.mock("../apis/index.js", () => ({
   apiSubtitle: jest.fn(),
   apiSummarizeContext: jest.fn(),
+  apiSummarizeContextAndVideo: jest.fn(),
 }));
 
 jest.mock("../apis/history.js", () => ({ clearMsgHistory: jest.fn() }));
-jest.mock("../libs/docInfo.js", () => ({ getDocInfo: () => ({}) }));
+let mockDocInfo = {};
+jest.mock("../libs/docInfo.js", () => ({
+  getDocInfo: () => ({ ...mockDocInfo }),
+}));
 
 jest.mock("./youtubePlayerUi.js", () => ({
   CONTROLS_SELECTOR: ".controls",
@@ -164,8 +169,10 @@ jest.mock("./youtubePlayerUi.js", () => ({
         ).YouTubePlayerUi)(options);
         ui.injectToggleButton = jest.fn();
         ui.updateMenuProps = jest.fn();
+        mockUiInstances.push(ui);
         return ui;
       }
+      mockUiInstances.push(this);
     }
     injectToggleButton = jest.fn();
     removeToggleButton = jest.fn();
@@ -188,7 +195,11 @@ jest.mock("./youtubeCaptionTracks.js", () => ({
 jest.mock("./youtubeSubtitleProcessing.js", () => ({
   builtinSegment: jest.fn(),
   formatSubtitles: jest.fn(),
-  getFromLang: () => "en",
+  getFromLang: (code) => code || "en",
+  isAsrCaptionTrack: jest.requireActual("./youtubeSubtitleProcessing.js")
+    .isAsrCaptionTrack,
+  splitEventsIntoChunks: jest.requireActual("./youtubeSubtitleProcessing.js")
+    .splitEventsIntoChunks,
   prepareTimedTextEvents: jest.fn(),
 }));
 
@@ -197,6 +208,7 @@ jest.mock("./youtubeAiSegmentation.js", () => ({
 }));
 
 jest.mock("./BilingualSubtitleManager.js", () => ({
+  buildHoverTranslationConfig: (config) => ({ ...config }),
   BilingualSubtitleManager: class {
     constructor({ formattedSubtitles, setting }) {
       this.formattedSubtitles = formattedSubtitles;
@@ -208,6 +220,7 @@ jest.mock("./BilingualSubtitleManager.js", () => ({
     destroy = jest.fn();
     appendSubtitles = jest.fn();
     repairChunkTranslations = jest.fn();
+    setIsAdPlaying = jest.fn();
   },
 }));
 
@@ -228,6 +241,23 @@ jest.mock("./YouTubeSubtitleList.js", () => ({
 }));
 
 const flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+const trackSnapshot = (videoId, track = mockTrack) => ({
+  videoId,
+  selectedTrack: track,
+  captionTracks: track ? [track] : [],
+  isAd: mockIsAd,
+  ready: mockSnapshotReady,
+});
+
+function deferTrackSnapshot() {
+  let finish;
+  const pending = new Promise((resolve) => {
+    finish = resolve;
+  });
+  mockSnapshotRequest.mockReturnValueOnce(pending);
+  return (videoId, track) => finish(trackSnapshot(videoId, track));
+}
 
 describe("YouTubeCaptionProvider acquisition lifecycle", () => {
   let provider;
@@ -326,17 +356,23 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     mockManagerSettings.length = 0;
     mockManagers.length = 0;
     mockUiOptions.length = 0;
+    mockUiInstances.length = 0;
     mockIsAd = false;
     mockSnapshotReady = true;
     mockAsrControllers.length = 0;
     mockDelayAsr = false;
     mockAsrSupported = true;
+    mockAsrService = { apiSlug: "asr" };
     mockRealUi = false;
+    mockDocInfo = {};
     mockTrack = { languageCode: "en", vssId: "a.en", kind: "asr" };
     window.history.replaceState({}, "", "/watch?v=video-1");
     document.body.innerHTML =
       '<div id="movie_player"><video></video><div class="ytp-right-controls"><button class="ytp-subtitles-button" aria-pressed="true"></button></div></div>';
     mockAcquire.mockImplementation(async (videoId) => mockResult(videoId));
+    mockSnapshotRequest.mockImplementation(async (_, videoId) =>
+      trackSnapshot(videoId)
+    );
     prepareTimedTextEvents.mockReturnValue({
       events: [{ text: "hello" }],
       flatEvents: [{ start: 0, end: 1000, text: "hello" }],
@@ -440,6 +476,35 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     expect(mockAcquire).toHaveBeenCalledTimes(2);
   });
 
+  test("ad end does not hide native captions before bilingual subtitles start", async () => {
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ad"><div class="ytp-ad-player-overlay-layout"></div></div><div class="ytp-right-controls"><button class="ytp-subtitles-button" aria-pressed="true"></button></div></div>';
+    mockAcquire.mockImplementationOnce(() => new Promise(() => {}));
+    create();
+    await flushPromises();
+    const playerUi = mockUiInstances.at(-1);
+    expect(mockManagers).toHaveLength(0);
+
+    document.querySelector(".ytp-ad-player-overlay-layout").remove();
+    await flushPromises();
+    expect(playerUi.hideYtCaption).not.toHaveBeenCalled();
+  });
+
+  test("ad end still hides native captions while bilingual subtitles are active", async () => {
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ad"><div class="ytp-ad-player-overlay-layout"></div></div><div class="ytp-right-controls"><button class="ytp-subtitles-button" aria-pressed="true"></button></div></div>';
+    create();
+    await flushPromises();
+    await flushPromises();
+    const playerUi = mockUiInstances.at(-1);
+    expect(mockManagers).toHaveLength(1);
+
+    playerUi.hideYtCaption.mockClear();
+    document.querySelector(".ytp-ad-player-overlay-layout").remove();
+    await flushPromises();
+    expect(playerUi.hideYtCaption).toHaveBeenCalledTimes(1);
+  });
+
   test("a slow cache lookup cannot restore the previous video after navigation", async () => {
     let resolveOld;
     captionCacheRequest.mockImplementationOnce(
@@ -460,6 +525,72 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     await flushPromises();
     expect(eventsToSubtitles).toHaveBeenCalledTimes(1);
     expect(eventsToSubtitles.mock.calls[0][0].videoId).toBe("video-2");
+  });
+
+  test("a late track snapshot cannot block or clear the next video's pending check", async () => {
+    const finishFirst = deferTrackSnapshot();
+    const finishSecond = deferTrackSnapshot();
+    create();
+    await flushPromises();
+    window.dispatchEvent(new Event("yt-navigate-start"));
+    window.history.replaceState({}, "", "/watch?v=video-2");
+    window.dispatchEvent(new Event("yt-navigate-finish"));
+    await flushPromises();
+    expect(mockSnapshotRequest).toHaveBeenLastCalledWith(
+      "snapshot",
+      "video-2",
+      { lightweight: true }
+    );
+    const manager = mockManagers.at(-1);
+    const otherTrack = { languageCode: "ja", vssId: ".ja" };
+    finishFirst("video-1", otherTrack);
+    await flushPromises();
+    window.dispatchEvent(new Event("popstate"));
+    await flushPromises();
+    expect(mockSnapshotRequest).toHaveBeenCalledTimes(2);
+    expect(mockAcquire).toHaveBeenCalledTimes(2);
+    expect(manager.destroy).not.toHaveBeenCalled();
+
+    mockTrack = otherTrack;
+    finishSecond("video-2", otherTrack);
+    await flushPromises();
+    expect(mockAcquire).toHaveBeenCalledTimes(3);
+    expect(mockAcquire).toHaveBeenLastCalledWith("video-2");
+    expect(props().acquisition.track).toEqual(otherTrack);
+  });
+
+  test("a URL change invalidates the old snapshot before the next player check", async () => {
+    const finishOld = deferTrackSnapshot();
+    create();
+    await flushPromises();
+    window.history.replaceState({}, "", "/watch?v=video-2");
+    finishOld("video-1", { languageCode: "ja", vssId: ".ja" });
+    await flushPromises();
+    expect(mockAcquire).toHaveBeenCalledTimes(1);
+    expect(mockManagers[0].destroy).not.toHaveBeenCalled();
+  });
+
+  test("a snapshot from a previous acquisition is stale even on the same video", async () => {
+    const finishOld = deferTrackSnapshot();
+    create();
+    await flushPromises();
+    await props().retryAcquisition();
+    finishOld("video-1", { languageCode: "ja", vssId: ".ja" });
+    await flushPromises();
+    expect(mockAcquire).toHaveBeenCalledTimes(2);
+    expect(mockManagers[0].destroy).not.toHaveBeenCalled();
+  });
+
+  test("a snapshot for another video cannot validate a cached track with the same ID", async () => {
+    captionCacheRequest.mockResolvedValueOnce({
+      entry: { ...mockResult("video-1"), trackKey: captionTrackId(mockTrack) },
+      generation: 0,
+    });
+    mockSnapshotRequest.mockResolvedValue(trackSnapshot("other-video"));
+    create();
+    await flushPromises();
+    expect(mockAcquire).toHaveBeenCalledWith("video-1");
+    expect(props().acquisition.source).toBe("capture");
   });
 
   test("changed segmentation settings reuse raw captions but run segmentation again", async () => {
@@ -650,6 +781,92 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     ]);
   });
 
+  const startCaptionStream = async (initialCues) => {
+    eventsToSubtitles.mockResolvedValueOnce([
+      initialCues,
+      10,
+      { scheduleUntil: jest.fn() },
+    ]);
+    create({ showList: "on" });
+    await flushPromises();
+    return {
+      onAppendSubtitles: eventsToSubtitles.mock.calls[0][0].onAppendSubtitles,
+      manager: mockManagers[0],
+    };
+  };
+
+  test("ordered stream cues skip reindexing and sorting the shared timeline", async () => {
+    const first = { start: 0, end: 1000, text: "first" };
+    const { onAppendSubtitles, manager } = await startCaptionStream([first]);
+    const timeline = manager.formattedSubtitles;
+    const list = YouTubeSubtitleList.mock.results[0].value;
+    const map = jest.spyOn(timeline, "map");
+    const sort = jest.spyOn(timeline, "sort");
+    const second = { start: 1000, end: 2000, text: "second" };
+    const third = { start: 2000, end: 3000, text: "third" };
+    onAppendSubtitles({ subtitles: [second], progressed: 20 });
+    onAppendSubtitles({ subtitles: [third], progressed: 30 });
+
+    expect(map).not.toHaveBeenCalled();
+    expect(sort).not.toHaveBeenCalled();
+    map.mockRestore();
+    sort.mockRestore();
+    expect(timeline).toEqual([first, second, third]);
+    expect(manager.appendSubtitles).toHaveBeenLastCalledWith([third]);
+    expect(manager.repairChunkTranslations.mock.calls.at(-1)[0][0]).toBe(third);
+    expect(list.setBilingualSubtitles).toHaveBeenLastCalledWith(timeline, 30);
+    expect(props().progressed).toBe(30);
+  });
+
+  test("stream corrections keep time order and report only the changed cues", async () => {
+    const last = { start: 2000, end: 3000, text: "draft" };
+    const { onAppendSubtitles, manager } = await startCaptionStream([last]);
+    const corrected = { ...last, text: "corrected" };
+    const first = { start: 0, end: 1000, text: "first" };
+    const middle = { start: 1000, end: 2000, text: "middle" };
+    const next = { start: 3000, end: 4000, text: "next" };
+    onAppendSubtitles({ subtitles: [corrected], progressed: 20 });
+    expect(manager.formattedSubtitles[0]).toBe(corrected);
+    onAppendSubtitles({ subtitles: [first], progressed: 30 });
+    expect(manager.formattedSubtitles).toEqual([first, corrected]);
+    first.isTranslating = true;
+    onAppendSubtitles({
+      subtitles: [next, middle, { ...first, translation: "一" }],
+      progressed: 60,
+    });
+    expect(manager.formattedSubtitles).toEqual([
+      first,
+      middle,
+      corrected,
+      next,
+    ]);
+    expect(manager.appendSubtitles).toHaveBeenLastCalledWith([
+      next,
+      middle,
+      first,
+    ]);
+    expect(manager.formattedSubtitles[0]).toBe(first);
+    expect(first.translation).toBe("一");
+    onAppendSubtitles({ subtitles: [], progressed: 70 });
+    expect(manager.appendSubtitles).toHaveBeenLastCalledWith([]);
+    expect(props().progressed).toBe(70);
+  });
+
+  test("a non-finite start inside the timeline cannot hide an existing cue", async () => {
+    const later = { start: 2000, end: 3000, text: "draft" };
+    const invalid = { start: NaN, end: 2000, text: "invalid" };
+    const earlier = { start: 0, end: 1000, text: "first" };
+    const { onAppendSubtitles, manager } = await startCaptionStream([
+      later,
+      invalid,
+      earlier,
+    ]);
+    const corrected = { ...later, text: "corrected" };
+    onAppendSubtitles({ subtitles: [corrected], progressed: 20 });
+    expect(manager.formattedSubtitles).toHaveLength(3);
+    expect(manager.formattedSubtitles).toContain(corrected);
+  });
+
   test("stream updates and final chunks retain identical objects while translating", async () => {
     let original, afterStream, afterFinal;
     eventsToSubtitles.mockImplementation(
@@ -767,6 +984,29 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
       observers.forEach((observer) => observer.disconnect());
       global.MutationObserver = NativeObserver;
     }
+  });
+  test("ASR opens the sidebar when showList is enabled and first cues arrive", async () => {
+    mockDelayAsr = true;
+    mockAcquire.mockReturnValue(new Promise(() => {}));
+    create({ asrApiSlug: "asr", showList: "on" });
+    await act(async () => flushPromises());
+    props().asrActions.start();
+    const asr = mockAsrControllers[0];
+    expect(asr.start).toHaveBeenCalledTimes(1);
+    expect(YouTubeSubtitleList).not.toHaveBeenCalled();
+    asr.options.onSubtitles(
+      [{ start: 0, end: 1000, text: "audio", translation: "语音" }],
+      { recognition: { percent: 10 } }
+    );
+    expect(YouTubeSubtitleList).toHaveBeenCalledTimes(1);
+    expect(props().subtitleListVisible).toBe(true);
+    YouTubeSubtitleList.mock.calls[0][2].onClose();
+    expect(props().subtitleListVisible).toBe(false);
+    asr.options.onSubtitles(
+      [{ start: 0, end: 1000, text: "audio", translation: "语音" }],
+      { recognition: { percent: 20 } }
+    );
+    expect(YouTubeSubtitleList).toHaveBeenCalledTimes(1);
   });
   test("ASR start does not open the sidebar, and the list switch can reopen it during recognition", async () => {
     mockDelayAsr = true;
@@ -1095,15 +1335,15 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     }
   );
 
-  test("configured ASR does not open a list during caption loading or when manually started cues arrive", async () => {
+  test("configured ASR does not open a list during caption loading, and opens when manually started cues arrive", async () => {
     mockAcquire.mockReturnValue(new Promise(() => {}));
     create({ showList: "on", asrApiSlug: "asr" });
     await flushPromises();
     expect(YouTubeSubtitleList).not.toHaveBeenCalled();
     props().asrActions.start();
     expect(mockManagers.at(-1).formattedSubtitles[0].text).toBe("audio");
-    expect(YouTubeSubtitleList).not.toHaveBeenCalled();
-    expect(props().subtitleListVisible).toBe(false);
+    expect(YouTubeSubtitleList).toHaveBeenCalledTimes(1);
+    expect(props().subtitleListVisible).toBe(true);
   });
 
   test("manual empty list reopens immediately after translation resumes without ASR support", async () => {
@@ -1225,6 +1465,141 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
       expect(YouTubeSubtitleList).not.toHaveBeenCalled();
     }
   );
+
+  test.each(["on", "mobile_off"])(
+    "Shorts with configured ASR and showList=%s does not auto-open on NO_SUBTITLES across polling, DOM mutations, and swipes",
+    async (showList) => {
+      jest.useFakeTimers();
+      try {
+        const flushAsync = async () => {
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+        };
+        let currentId = "short-1";
+        window.history.replaceState({}, "", `/shorts/${currentId}`);
+        const player = document.getElementById("movie_player");
+        player.id = "shorts-player";
+        player.className = "html5-video-player";
+        player.getVideoData = () => ({ video_id: currentId });
+        mockTrack = null;
+        mockAcquire.mockRejectedValue(
+          Object.assign(new Error("empty"), { code: "NO_SUBTITLES" })
+        );
+        create({ asrApiSlug: "asr", showList });
+        await flushAsync();
+        expect(mockAcquire).toHaveBeenLastCalledWith("short-1");
+        expect(props().acquisition).toMatchObject({
+          phase: "empty",
+          code: "NO_SUBTITLES",
+        });
+        expect(YouTubeSubtitleList).not.toHaveBeenCalled();
+        expect(props().subtitleListVisible).toBe(false);
+
+        // 1 秒轮询会再次调用 #checkPlayer -> #ensureSubtitleList，不能借 canRecommendAsr 自动弹窗。
+        jest.advanceTimersByTime(1000);
+        await flushAsync();
+        expect(YouTubeSubtitleList).not.toHaveBeenCalled();
+
+        // DOM 变更触发 MutationObserver -> #checkPlayer -> #ensureSubtitleList，仍不得自动弹窗。
+        document.body.appendChild(document.createElement("div"));
+        await flushAsync();
+        expect(YouTubeSubtitleList).not.toHaveBeenCalled();
+
+        // 上下滑切到下一个无字幕 Short 后依然保持不自动弹出。
+        currentId = "short-2";
+        window.dispatchEvent(new Event("yt-navigate-start"));
+        window.history.replaceState({}, "", `/shorts/${currentId}`);
+        window.dispatchEvent(new Event("yt-navigate-finish"));
+        await flushAsync();
+        jest.advanceTimersByTime(1000);
+        await flushAsync();
+        expect(mockAcquire).toHaveBeenLastCalledWith("short-2");
+        expect(props().acquisition).toMatchObject({
+          phase: "empty",
+          code: "NO_SUBTITLES",
+        });
+        expect(YouTubeSubtitleList).not.toHaveBeenCalled();
+        expect(props().subtitleListVisible).toBe(false);
+        expect(mockAsrControllers[0].start).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  test("manual list toggle and manual ASR start still work on captionless Shorts", async () => {
+    let currentId = "short-1";
+    window.history.replaceState({}, "", `/shorts/${currentId}`);
+    const player = document.getElementById("movie_player");
+    player.id = "shorts-player";
+    player.className = "html5-video-player";
+    player.getVideoData = () => ({ video_id: currentId });
+    mockTrack = null;
+    mockAcquire.mockRejectedValue(
+      Object.assign(new Error("empty"), { code: "NO_SUBTITLES" })
+    );
+    create({ asrApiSlug: "asr", showList: "on" });
+    await flushPromises();
+    expect(YouTubeSubtitleList).not.toHaveBeenCalled();
+    expect(props().subtitleListVisible).toBe(false);
+
+    props().onSubtitleListToggle(true);
+    expect(YouTubeSubtitleList).toHaveBeenCalledTimes(1);
+    expect(props().subtitleListVisible).toBe(true);
+    const firstList = YouTubeSubtitleList.mock.results[0].value;
+    expect(firstList.selectAsrTab).not.toHaveBeenCalled();
+    expect(firstList.updateAsrState).toHaveBeenCalledWith(
+      expect.objectContaining({ available: true, active: false })
+    );
+
+    // 手动打开后在 Shorts 间切换仍应保持展开状态。
+    currentId = "short-2";
+    window.dispatchEvent(new Event("yt-navigate-start"));
+    window.history.replaceState({}, "", `/shorts/${currentId}`);
+    window.dispatchEvent(new Event("yt-navigate-finish"));
+    await flushPromises();
+    expect(YouTubeSubtitleList).toHaveBeenCalledTimes(2);
+    expect(props().subtitleListVisible).toBe(true);
+    const secondList = YouTubeSubtitleList.mock.results[1].value;
+    expect(secondList.selectAsrTab).not.toHaveBeenCalled();
+
+    // 手动点击开启音频识别后应正常工作并把识别结果同步到列表。
+    props().asrActions.start();
+    expect(mockAsrControllers[0].start).toHaveBeenCalledTimes(1);
+    expect(props().asr.active).toBe(true);
+    expect(secondList.setBilingualSubtitles).toHaveBeenCalledWith(
+      [expect.objectContaining({ text: "audio", translation: "语音" })],
+      100
+    );
+  });
+
+  test("regular watch still auto-suggests the ASR tab once on NO_SUBTITLES after a captionless Short", async () => {
+    const player = document.getElementById("movie_player");
+    player.id = "shorts-player";
+    player.className = "html5-video-player";
+    player.getVideoData = () => ({ video_id: "short-1" });
+    window.history.replaceState({}, "", "/shorts/short-1");
+    mockTrack = null;
+    mockAcquire.mockRejectedValue(
+      Object.assign(new Error("empty"), { code: "NO_SUBTITLES" })
+    );
+    create({ asrApiSlug: "asr", showList: "on" });
+    await flushPromises();
+    expect(YouTubeSubtitleList).not.toHaveBeenCalled();
+
+    // 切回普通 /watch 无字幕视频时仍应自动打开面板并推荐一次 ASR 标签页。
+    player.id = "movie_player";
+    player.getVideoData = () => ({ video_id: "video-2" });
+    window.dispatchEvent(new Event("yt-navigate-start"));
+    window.history.replaceState({}, "", "/watch?v=video-2");
+    window.dispatchEvent(new Event("yt-navigate-finish"));
+    await flushPromises();
+    expect(YouTubeSubtitleList).toHaveBeenCalledTimes(1);
+    const list = YouTubeSubtitleList.mock.results[0].value;
+    expect(list.selectAsrTab).toHaveBeenCalledTimes(1);
+    YouTubeSubtitleList.mock.calls[0][2].retryCaptions();
+    await flushPromises();
+    expect(list.selectAsrTab).toHaveBeenCalledTimes(1);
+  });
 
   test("an unavailable configured service does not suggest ASR", async () => {
     mockAcquire.mockReturnValue(new Promise(() => {}));
@@ -1389,6 +1764,267 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     expect(mockAcquire).toHaveBeenCalledTimes(2);
   });
 
+  describe("programmatic CC off", () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    const start = async (setting, phase = "ready") => {
+      await act(async () => {
+        create(setting);
+      });
+      expect(props().acquisition.phase).toBe(phase);
+      return document.querySelector(".ytp-subtitles-button");
+    };
+    const setCc = async (cc, pressed) => {
+      await act(async () => {
+        cc.setAttribute("aria-pressed", pressed);
+      });
+    };
+
+    test("stops once after sustained off and resumes when CC returns", async () => {
+      const cc = await start();
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(800);
+      expect(mockManagers[0].destroy).not.toHaveBeenCalled();
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(200);
+      expect(props().acquisition.phase).toBe("cc_off");
+      expect(mockManagers[0].destroy).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(2000);
+      expect(mockAcquire).toHaveBeenCalledTimes(1);
+
+      await setCc(cc, "true");
+      expect(mockAcquire).toHaveBeenCalledTimes(2);
+      expect(props().acquisition.phase).toBe("ready");
+    });
+
+    test("ignores a brief off during track initialization", async () => {
+      const cc = await start();
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(500);
+      await setCc(cc, "true");
+      jest.advanceTimersByTime(1000);
+      expect(props().acquisition.phase).toBe("ready");
+      expect(mockManagers[0].destroy).not.toHaveBeenCalled();
+      expect(mockAcquire).toHaveBeenCalledTimes(1);
+    });
+
+    test("keeps an in-flight acquisition when CC quickly returns", async () => {
+      let finish;
+      mockAcquire.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          })
+      );
+      const cc = await start({}, "loading");
+      await setCc(cc, "false");
+      await setCc(cc, "true");
+      expect(props().acquisition.phase).toBe("loading");
+      await act(async () => {
+        finish(mockResult("video-1"));
+      });
+      expect(props().acquisition.phase).toBe("ready");
+      expect(mockAcquire).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      ["NO_SUBTITLES", "empty"],
+      ["TRACK_UNAVAILABLE", "error"],
+    ])(
+      "retries %s when CC returns before confirmation",
+      async (code, phase) => {
+        mockAcquire.mockRejectedValueOnce(Object.assign(new Error(), { code }));
+        const cc = await start({}, phase);
+        await setCc(cc, "false");
+        jest.advanceTimersByTime(500);
+        cc.dispatchEvent(new Event("pointerdown"));
+        await setCc(cc, "true");
+        jest.advanceTimersByTime(1000);
+        expect(props().acquisition.phase).toBe("ready");
+        expect(mockAcquire).toHaveBeenCalledTimes(2);
+      }
+    );
+
+    test("preserves cooldown when CC returns through an unknown state", async () => {
+      mockAcquire.mockRejectedValueOnce(
+        Object.assign(new Error(), {
+          code: "RATE_LIMITED",
+          cooldownUntil: Date.now() + 60000,
+        })
+      );
+      const cc = await start({}, "error");
+      await setCc(cc, "false");
+      await act(async () => {
+        cc.removeAttribute("aria-pressed");
+      });
+      await setCc(cc, "true");
+      expect(props().acquisition.phase).toBe("cooldown");
+      expect(mockAcquire).toHaveBeenCalledTimes(1);
+    });
+
+    test("repeated off does not undo an explicit translation restart", async () => {
+      const cc = await start();
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(500);
+      await act(async () => {
+        provider.updateSetting({ name: "autoTranslate", value: false });
+        provider.updateSetting({ name: "autoTranslate", value: true });
+      });
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(2000);
+      expect(props().acquisition.phase).toBe("ready");
+      expect(mockAcquire).toHaveBeenCalledTimes(2);
+    });
+
+    test("requires a fresh confirmation after a missing aria-pressed", async () => {
+      const cc = await start();
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(500);
+      await act(async () => {
+        cc.removeAttribute("aria-pressed");
+      });
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(500);
+      expect(props().acquisition.phase).toBe("ready");
+      jest.advanceTimersByTime(500);
+      expect(props().acquisition.phase).toBe("cc_off");
+    });
+
+    test("discards pending stops on button replacement and teardown", async () => {
+      const cc = await start();
+      const replacement = cc.cloneNode();
+      await setCc(cc, "false");
+      cc.replaceWith(replacement);
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+      });
+      expect(props().acquisition.phase).toBe("ready");
+      await setCc(replacement, "false");
+      provider.destroy();
+      mockCancel.mockClear();
+      jest.advanceTimersByTime(1000);
+      expect(mockCancel).not.toHaveBeenCalled();
+    });
+
+    test("rechecks a player reattached after confirmation expired", async () => {
+      const cc = await start();
+      const player = document.getElementById("movie_player");
+      await setCc(cc, "false");
+      player.remove();
+      jest.advanceTimersByTime(1000);
+      expect(props().acquisition.phase).toBe("ready");
+      document.body.appendChild(player);
+      jest.advanceTimersByTime(1000);
+      expect(props().acquisition.phase).toBe("cc_off");
+    });
+
+    test("does not carry a pending stop to a new video using the same button", async () => {
+      const cc = await start();
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(500);
+      window.dispatchEvent(new Event("yt-navigate-start"));
+      window.history.replaceState({}, "", "/watch?v=video-2");
+      cc.setAttribute("aria-pressed", "true");
+      await act(async () => {
+        window.dispatchEvent(new Event("yt-navigate-finish"));
+      });
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(500);
+      expect(props().acquisition.phase).toBe("ready");
+      jest.advanceTimersByTime(500);
+      expect(props().acquisition.phase).toBe("cc_off");
+    });
+
+    test("keeps translating while a usable ASR service awaits manual start", async () => {
+      const cc = await start({ asrApiSlug: "asr" });
+      await setCc(cc, "false");
+      jest.advanceTimersByTime(2000);
+      expect(props().acquisition.phase).toBe("ready");
+      expect(mockManagers[0].destroy).not.toHaveBeenCalled();
+    });
+
+    test("rechecks ASR availability before stopping", async () => {
+      mockAsrService = null;
+      const cc = await start({ asrApiSlug: "asr" });
+      await setCc(cc, "false");
+      mockAsrService = { apiSlug: "asr" };
+      jest.advanceTimersByTime(1000);
+      expect(props().acquisition.phase).toBe("ready");
+    });
+  });
+
+  test("does not translate while YouTube CC is off at startup and starts once CC is turned on", async () => {
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ytp-right-controls"><button class="ytp-subtitles-button" aria-pressed="false"></button></div></div>';
+    create();
+    await act(async () => flushPromises());
+    expect(mockAcquire).not.toHaveBeenCalled();
+    expect(props().acquisition.phase).toBe("idle");
+    const cc = document.querySelector(".ytp-subtitles-button");
+    cc.setAttribute("aria-pressed", "true");
+    await act(async () => flushPromises());
+    expect(mockAcquire).toHaveBeenCalledTimes(1);
+    expect(props().acquisition.phase).toBe("ready");
+  });
+
+  test("stops an acquisition which started before the CC button appeared", async () => {
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ytp-right-controls"></div></div>';
+    let finishAcquire;
+    mockAcquire.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishAcquire = resolve;
+        })
+    );
+    create();
+    await act(async () => flushPromises());
+    expect(mockAcquire).toHaveBeenCalledTimes(1);
+
+    document.querySelector(".ytp-right-controls").innerHTML =
+      '<button class="ytp-subtitles-button" aria-pressed="false"></button>';
+    await act(async () => flushPromises());
+    expect(mockCancel).toHaveBeenCalled();
+    expect(props().acquisition.phase).toBe("cc_off");
+
+    finishAcquire(mockResult("video-1"));
+    await act(async () => flushPromises());
+    expect(mockAcquire).toHaveBeenCalledTimes(1);
+    expect(props().acquisition.phase).toBe("cc_off");
+  });
+
+  test("stops the renderer when the CC control is rebuilt while off", async () => {
+    create();
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("ready");
+
+    const oldCc = document.querySelector(".ytp-subtitles-button");
+    const freshCc = document.createElement("button");
+    freshCc.className = "ytp-subtitles-button";
+    freshCc.setAttribute("aria-pressed", "false");
+    oldCc.replaceWith(freshCc);
+    await act(async () => flushPromises());
+
+    expect(mockManagers[0].destroy).toHaveBeenCalled();
+    expect(props().acquisition.phase).toBe("cc_off");
+  });
+
+  test("does not translate when a configured ASR service is unavailable", async () => {
+    mockAsrService = null;
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ytp-right-controls"><button class="ytp-subtitles-button" aria-pressed="false"></button></div></div>';
+    create({ asrApiSlug: "asr" });
+    await act(async () => flushPromises());
+    expect(mockAsrControllers).toHaveLength(1);
+    expect(mockAcquire).not.toHaveBeenCalled();
+    expect(props().acquisition.phase).toBe("idle");
+  });
+
   test("YouTube changing CC during track initialization is not treated as a user stop", async () => {
     create();
     await act(async () => flushPromises());
@@ -1398,6 +2034,83 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     await act(async () => flushPromises());
     expect(props().acquisition.phase).toBe("ready");
     expect(mockAcquire).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps translating when a known CC button briefly loses aria-pressed before reporting false", async () => {
+    create();
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("ready");
+
+    const cc = document.querySelector(".ytp-subtitles-button");
+    cc.removeAttribute("aria-pressed");
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("ready");
+
+    cc.setAttribute("aria-pressed", "false");
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("ready");
+    expect(mockManagers[0].destroy).not.toHaveBeenCalled();
+  });
+
+  test("stops the renderer when a CC button bound without aria-pressed later reports false", async () => {
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ytp-right-controls"><button class="ytp-subtitles-button"></button></div></div>';
+    create();
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("ready");
+
+    const cc = document.querySelector(".ytp-subtitles-button");
+    cc.setAttribute("aria-pressed", "false");
+    await act(async () => flushPromises());
+    expect(mockManagers[0].destroy).toHaveBeenCalled();
+    expect(props().acquisition.phase).toBe("cc_off");
+
+    cc.setAttribute("aria-pressed", "true");
+    await act(async () => flushPromises());
+    expect(mockAcquire).toHaveBeenCalledTimes(2);
+    expect(props().acquisition.phase).toBe("ready");
+  });
+
+  test("keeps running when an initially unattributed CC button later reports false with active ASR service", async () => {
+    mockAsrService = { apiSlug: "asr", apiType: "openai" };
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ytp-right-controls"><button class="ytp-subtitles-button"></button></div></div>';
+    create({ asrApiSlug: "asr" });
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("ready");
+
+    document
+      .querySelector(".ytp-subtitles-button")
+      .setAttribute("aria-pressed", "false");
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("ready");
+  });
+
+  test("stops an acquisition during early cache lookup when CC reports false", async () => {
+    let finishCacheLookup;
+    captionCacheRequest.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishCacheLookup = resolve;
+        })
+    );
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ytp-right-controls"><button class="ytp-subtitles-button"></button></div></div>';
+    create({ showList: false });
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("loading");
+    expect(mockAcquire).not.toHaveBeenCalled();
+
+    document
+      .querySelector(".ytp-subtitles-button")
+      .setAttribute("aria-pressed", "false");
+    await act(async () => flushPromises());
+    expect(props().acquisition.phase).toBe("cc_off");
+
+    finishCacheLookup(null);
+    await act(async () => flushPromises());
+    expect(mockAcquire).not.toHaveBeenCalled();
+    expect(props().acquisition.phase).toBe("cc_off");
   });
 
   test("fetch retry failure preserves same-track subtitles and translation retry does not fetch", async () => {
@@ -1743,5 +2456,886 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
 
     // 防抖后只执行一次重译
     expect(eventsToSubtitles).toHaveBeenCalledTimes(2);
+  });
+
+  test("passes track ASR status to prepareTimedTextEvents", async () => {
+    mockTrack = { languageCode: "en", vssId: "a.en", kind: "asr" };
+    create();
+    await flushPromises();
+    await flushPromises();
+
+    expect(prepareTimedTextEvents).toHaveBeenCalledWith(
+      expect.any(Array),
+      "en",
+      { isAsr: true }
+    );
+
+    mockProviders.splice(0).forEach((p) => p.destroy());
+    prepareTimedTextEvents.mockClear();
+
+    mockTrack = { languageCode: "en", vssId: ".en", kind: "" };
+    create();
+    await flushPromises();
+    await flushPromises();
+
+    expect(prepareTimedTextEvents).toHaveBeenCalledWith(
+      expect.any(Array),
+      "en",
+      { isAsr: false }
+    );
+  });
+
+  test("re-enabling CC after toggling it off mid-translation restarts segmentation instead of sticking on processingId", async () => {
+    let resolveFirst;
+    eventsToSubtitles
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockResolvedValueOnce([
+        [{ start: 0, end: 1000, text: "hello", translation: "你好" }],
+        100,
+        null,
+      ]);
+
+    create();
+    await flushPromises();
+    await flushPromises();
+    expect(eventsToSubtitles).toHaveBeenCalledTimes(1);
+
+    const ccBtn = document.querySelector(".ytp-subtitles-button");
+    ccBtn.dispatchEvent(new Event("pointerdown"));
+    ccBtn.setAttribute("aria-pressed", "false");
+    await flushPromises();
+
+    // Even if the cancelled first run settles later, it must not block the new run.
+    resolveFirst?.([[], 0, null]);
+    await flushPromises();
+
+    ccBtn.dispatchEvent(new Event("pointerdown"));
+    ccBtn.setAttribute("aria-pressed", "true");
+    await flushPromises();
+    await flushPromises();
+
+    expect(eventsToSubtitles).toHaveBeenCalledTimes(2);
+    expect(mockManagers.length).toBeGreaterThan(0);
+  });
+
+  test("still runs AI context enrichment with full transcript when getDocInfo already has a DOM summary", async () => {
+    mockDocInfo = {
+      title: "Sample Video Title",
+      description: "Video description",
+      summary: "Raw YouTube DOM description text",
+    };
+    const longTranscript = Array.from(
+      { length: 1200 },
+      (_, i) => `segment${i}`
+    ).join(" ");
+    expect(longTranscript.length).toBeGreaterThan(8000);
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 600000, text: longTranscript }],
+    });
+    apiSummarizeContext.mockResolvedValueOnce("AI extracted video context");
+
+    create({
+      aiContextSlug: "ai",
+      transApis: [{ apiSlug: "ai", apiType: "OpenAI", apiName: "AI" }],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+    expect(apiSummarizeContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        videoId: "video-1",
+        title: "Sample Video Title",
+        transcript: longTranscript,
+      })
+    );
+    expect(eventsToSubtitles.mock.calls[0][0].docInfo.summary).toBe(
+      "AI extracted video context"
+    );
+  });
+
+  test("samples head, middle, and tail when transcript exceeds 60000 characters", async () => {
+    const headMarker = "HEAD_TOPIC_NEBULACORE";
+    const middleMarker = "MIDDLE_TOPIC_QUASAR";
+    const tailMarker = "TAIL_TOPIC_HORIZON";
+    const fillerA = "a".repeat(35000);
+    const fillerB = "b".repeat(35000);
+    const oversizedTranscript = `${headMarker} ${fillerA} ${middleMarker} ${fillerB} ${tailMarker}`;
+    expect(oversizedTranscript.length).toBeGreaterThan(60000);
+
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: oversizedTranscript }],
+      flatEvents: [{ start: 0, end: 18000000, text: oversizedTranscript }],
+    });
+    apiSummarizeContext.mockResolvedValueOnce("Sampled context");
+
+    create({
+      aiContextSlug: "ai",
+      transApis: [{ apiSlug: "ai", apiType: "OpenAI", apiName: "AI" }],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+    const sentTranscript = apiSummarizeContext.mock.calls[0][0].transcript;
+    expect(sentTranscript.length).toBeLessThanOrEqual(60000);
+    expect(sentTranscript).toContain(headMarker);
+    expect(sentTranscript).toContain(middleMarker);
+    expect(sentTranscript).toContain(tailMarker);
+    expect(sentTranscript).toContain("\n...\n");
+  });
+
+  test("combines AI context with video summary in one streaming request and unblocks eventsToSubtitles on onContextReady before combinedPromise settles", async () => {
+    document.title = "Fallback Document Title";
+    const longTranscript = Array.from(
+      { length: 1200 },
+      (_, i) => `segment${i}`
+    ).join(" ");
+    expect(longTranscript.length).toBeGreaterThan(8000);
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 600000, text: longTranscript }],
+    });
+
+    let triggerContextReady;
+    let resolveCombined;
+    apiSummarizeContextAndVideo.mockImplementationOnce(({ onContextReady }) => {
+      triggerContextReady = onContextReady;
+      return new Promise((resolve) => {
+        resolveCombined = resolve;
+      });
+    });
+
+    create({
+      aiContextSlug: "ai",
+      summaryApiSlug: "ai",
+      combineContextAndVideoSummary: true,
+      toLang: "zh-CN",
+      transApis: [{ apiSlug: "ai", apiType: "OpenAI", apiName: "AI" }],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContext).not.toHaveBeenCalled();
+    expect(apiSummarizeContextAndVideo).toHaveBeenCalledTimes(1);
+    expect(apiSummarizeContextAndVideo).toHaveBeenCalledWith(
+      expect.objectContaining({
+        videoId: "video-1",
+        title: "Fallback Document Title",
+        description: "",
+        transcript: longTranscript,
+        summaryTranscript: longTranscript,
+        to: "zh-CN",
+      })
+    );
+    expect(eventsToSubtitles).not.toHaveBeenCalled();
+
+    // 流式提前闭合 </context> 后，即使整个 combinedPromise 尚未 resolve，字幕翻译也应立即放行。
+    triggerContextReady("Streamed context briefing");
+    await flushPromises();
+    await flushPromises();
+
+    expect(eventsToSubtitles).toHaveBeenCalledTimes(1);
+    expect(eventsToSubtitles.mock.calls[0][0].docInfo.summary).toBe(
+      "Streamed context briefing"
+    );
+
+    resolveCombined({
+      context: "Streamed context briefing",
+      summary: "Combined markdown video summary",
+    });
+    await flushPromises();
+  });
+
+  test("does not combine context and video summary when aiContextSlug differs from summaryApiSlug", async () => {
+    const longTranscript = Array.from(
+      { length: 100 },
+      (_, i) => `segment${i}`
+    ).join(" ");
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 60000, text: longTranscript }],
+    });
+    apiSummarizeContext.mockResolvedValueOnce("Context from model A");
+
+    create({
+      aiContextSlug: "ai-a",
+      summaryApiSlug: "ai-b",
+      combineContextAndVideoSummary: true,
+      toLang: "zh-CN",
+      transApis: [
+        { apiSlug: "ai-a", apiType: "openai", apiName: "AI A" },
+        { apiSlug: "ai-b", apiType: "openai", apiName: "AI B" },
+      ],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContextAndVideo).not.toHaveBeenCalled();
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+  });
+
+  test("skips combining and falls back to standalone apiSummarizeContext when transcript exceeds sampling limit", async () => {
+    const oversizedTranscript = "word ".repeat(14000);
+    expect(oversizedTranscript.length).toBeGreaterThan(60000);
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: oversizedTranscript }],
+      flatEvents: [{ start: 0, end: 3600000, text: oversizedTranscript }],
+    });
+    apiSummarizeContext.mockResolvedValueOnce("Sampled context only");
+
+    create({
+      aiContextSlug: "ai",
+      summaryApiSlug: "ai",
+      combineContextAndVideoSummary: true,
+      toLang: "zh-CN",
+      transApis: [{ apiSlug: "ai", apiType: "OpenAI", apiName: "AI" }],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContextAndVideo).not.toHaveBeenCalled();
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not abort in-flight combined summary stream when apiSlug or termsList changes after onContextReady, but aborts on aiContextSlug change or destroy", async () => {
+    const longTranscript = Array.from(
+      { length: 200 },
+      (_, i) => `segment${i}`
+    ).join(" ");
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 60000, text: longTranscript }],
+    });
+
+    let triggerContextReady;
+    let capturedSignal;
+    let resolveCombined;
+    apiSummarizeContextAndVideo.mockImplementationOnce(
+      ({ onContextReady, signal }) => {
+        triggerContextReady = onContextReady;
+        capturedSignal = signal;
+        return new Promise((resolve) => {
+          resolveCombined = resolve;
+        });
+      }
+    );
+
+    const provider = create({
+      apiSlug: "trans-a",
+      aiContextSlug: "ai",
+      summaryApiSlug: "ai",
+      combineContextAndVideoSummary: true,
+      toLang: "zh-CN",
+      transApis: [
+        { apiSlug: "trans-a", apiType: "OpenAI", apiName: "Trans A" },
+        { apiSlug: "trans-b", apiType: "OpenAI", apiName: "Trans B" },
+        { apiSlug: "ai", apiType: "OpenAI", apiName: "AI" },
+      ],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContextAndVideo).toHaveBeenCalledTimes(1);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal.aborted).toBe(false);
+
+    // 放行上下文后，后台 <summary> 仍在流式生成中。
+    triggerContextReady("Streamed context");
+    await flushPromises();
+    await flushPromises();
+
+    // 切换字幕翻译接口 apiSlug 与修改 termsList 不应中断后台合并总结流。
+    provider.updateSetting({ name: "apiSlug", value: "trans-b" });
+    await flushPromises();
+    await flushPromises();
+    expect(capturedSignal.aborted).toBe(false);
+
+    provider.updateSetting({ name: "termsList", value: ["tbl_1"] });
+    await flushPromises();
+    expect(capturedSignal.aborted).toBe(false);
+
+    // 销毁 provider 时应正确中止后台合并总结流。
+    provider.destroy();
+    expect(capturedSignal.aborted).toBe(true);
+
+    resolveCombined({ context: "Streamed context", summary: "" });
+    await flushPromises();
+  });
+
+  test.each([
+    {
+      label: "LocalAI",
+      api: {
+        apiSlug: "ai",
+        apiType: "LocalAI",
+        apiName: "LocalAI",
+        modelRef: "qwen2.5-0.5b",
+      },
+    },
+    {
+      label: "Custom",
+      api: { apiSlug: "ai", apiType: "Custom", apiName: "Custom" },
+    },
+    {
+      label: "useStream=false",
+      api: {
+        apiSlug: "ai",
+        apiType: "OpenAI",
+        apiName: "OpenAI No Stream",
+        useStream: false,
+      },
+    },
+  ])(
+    "skips combining and falls back to standalone apiSummarizeContext for non-streaming service ($label)",
+    async ({ api }) => {
+      const longTranscript = Array.from(
+        { length: 100 },
+        (_, i) => `segment${i}`
+      ).join(" ");
+      prepareTimedTextEvents.mockReturnValue({
+        events: [{ text: longTranscript }],
+        flatEvents: [{ start: 0, end: 60000, text: longTranscript }],
+      });
+      apiSummarizeContext.mockResolvedValueOnce("Standalone context");
+
+      create({
+        aiContextSlug: "ai",
+        summaryApiSlug: "ai",
+        combineContextAndVideoSummary: true,
+        toLang: "zh-CN",
+        transApis: [api],
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(apiSummarizeContextAndVideo).not.toHaveBeenCalled();
+      expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test("does not mark AI caption cache complete when any chunk fell back to rule-based segmentation", async () => {
+    let persistedEntry = null;
+    captionSegmentationSignature.mockResolvedValue("seg-sig-ai");
+    captionTranslationSignature.mockResolvedValue("trans-sig-1");
+    captionCacheRequest.mockImplementation(async (action, payload) => {
+      if (action === "lookup") {
+        return persistedEntry
+          ? { entry: persistedEntry, generation: 0 }
+          : { entry: null, generation: 0 };
+      }
+      if (action === "put") {
+        persistedEntry = payload.entry;
+      }
+      return true;
+    });
+    eventsToSubtitles.mockImplementationOnce(async ({ onChunkComplete }) => {
+      const fallbackCues = [
+        { start: 0, end: 1000, text: "hello", translation: "" },
+      ];
+      onChunkComplete?.({
+        subtitles: fallbackCues,
+        progressed: 100,
+        start: 0,
+        end: 1000,
+        isFallback: true,
+      });
+      return [fallbackCues, 100, null];
+    });
+
+    create({
+      segSlug: apiA.apiSlug,
+      apiSetting: apiA,
+      transApis: [apiA],
+    });
+    await flushPromises();
+    await flushPromises();
+    await new Promise((r) => setTimeout(r, 1100));
+    await flushPromises();
+
+    expect(persistedEntry?.bilingual?.complete).toBe(false);
+
+    // 重新打开视频后，由于缓存未标记 complete，应重新执行 eventsToSubtitles 而非永久复用规则断句缓存。
+    mockProviders.splice(0).forEach((p) => p.destroy());
+    eventsToSubtitles.mockImplementationOnce(async ({ onChunkComplete }) => {
+      const aiCues = [
+        { start: 0, end: 1000, text: "hello", translation: "你好" },
+      ];
+      onChunkComplete?.({
+        subtitles: aiCues,
+        progressed: 100,
+        start: 0,
+        end: 1000,
+        isFallback: false,
+      });
+      return [aiCues, 100, null];
+    });
+
+    create({
+      segSlug: apiA.apiSlug,
+      apiSetting: apiA,
+      transApis: [apiA],
+    });
+    await flushPromises();
+    await flushPromises();
+    await new Promise((r) => setTimeout(r, 1100));
+    await flushPromises();
+
+    expect(eventsToSubtitles).toHaveBeenCalledTimes(2);
+    expect(persistedEntry?.bilingual?.complete).toBe(true);
+  });
+
+  test("keeps cached bilingual.complete false on silent partial tail fallback via real eventsToSubtitles", async () => {
+    const actualSegmentation = jest.requireActual("./youtubeAiSegmentation");
+    let persistedEntry = null;
+    captionSegmentationSignature.mockResolvedValue("seg-sig-ai");
+    captionTranslationSignature.mockResolvedValue("trans-sig-1");
+    captionCacheRequest.mockImplementation(async (action, payload) => {
+      if (action === "lookup") {
+        return persistedEntry
+          ? { entry: persistedEntry, generation: 0 }
+          : { entry: null, generation: 0 };
+      }
+      if (action === "put") {
+        persistedEntry = payload.entry;
+      }
+      return true;
+    });
+    prepareTimedTextEvents.mockReturnValue({
+      events: [
+        { tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "hello" }] },
+        { tStartMs: 1000, dDurationMs: 1000, segs: [{ utf8: "world" }] },
+      ],
+      flatEvents: [
+        { start: 0, end: 1000, text: "hello" },
+        { start: 1000, end: 2000, text: "world" },
+      ],
+    });
+    apiSubtitle
+      .mockResolvedValueOnce([
+        {
+          start: 0,
+          end: 1000,
+          text: "hello",
+          translation: "你好",
+          _si: 0,
+          _ei: 0,
+        },
+      ])
+      .mockRejectedValueOnce(new Error("Request timed out"));
+    eventsToSubtitles.mockImplementationOnce((params) =>
+      actualSegmentation.eventsToSubtitles({
+        ...params,
+        formatSubtitles: (evs) => evs.map((e) => ({ ...e, translation: "" })),
+      })
+    );
+
+    create({
+      segSlug: apiA.apiSlug,
+      apiSetting: apiA,
+      transApis: [apiA],
+    });
+    await flushPromises();
+    await flushPromises();
+    await new Promise((r) => setTimeout(r, 1100));
+    await flushPromises();
+
+    expect(apiSubtitle).toHaveBeenCalledTimes(2);
+    expect(persistedEntry?.bilingual?.complete).toBe(false);
+    const fallbackNotifications =
+      mockUiInstances
+        .at(-1)
+        ?.showNotification.mock.calls.filter(([msg]) =>
+          /ai_segmentation_.*_fallback/.test(String(msg))
+        ) || [];
+    expect(fallbackNotifications).toHaveLength(0);
+  });
+
+  test("auto-swaps to toLang2 when caption language matches toLang", async () => {
+    const prev = mockIsSameLang.getMockImplementation();
+    mockIsSameLang.mockImplementation((a, b) => {
+      const norm = (v) =>
+        String(v || "")
+          .toLowerCase()
+          .split("-")[0];
+      return norm(a) === norm(b);
+    });
+    try {
+      create({
+        toLang: "en",
+        toLang2: "es",
+        showList: "on",
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mockUiInstances[0].showNotification).not.toHaveBeenCalledWith(
+        "subtitle_same_lang"
+      );
+      expect(captionSegmentationSignature).toHaveBeenCalledWith(
+        expect.objectContaining({ toLang: "es" })
+      );
+      expect(captionTranslationSignature).toHaveBeenCalledWith(
+        expect.objectContaining({ toLang: "es" })
+      );
+      expect(eventsToSubtitles).toHaveBeenCalledWith(
+        expect.objectContaining({
+          setting: expect.objectContaining({ toLang: "es" }),
+        })
+      );
+      expect(mockManagers[0].setting.toLang).toBe("es");
+
+      const listOptions = YouTubeSubtitleList.mock.calls.at(-1)[2];
+      expect(listOptions.getSummaryConfig().to).toBe("es");
+      expect(listOptions.getTranslationConfig().toLang).toBe("es");
+      expect(mockManagers[0].setting.getTranslationConfig().toLang).toBe("es");
+
+      const putCall = captionCacheRequest.mock.calls.find(
+        ([action, payload]) => action === "put" && payload?.entry?.bilingual
+      );
+      if (putCall) {
+        expect(putCall[1].entry.bilingual.toLang).toBe("es");
+      }
+    } finally {
+      mockIsSameLang.mockImplementation(prev || (() => false));
+    }
+  });
+
+  test.each([
+    ["toLang2 is empty", { toLang: "en", toLang2: "" }],
+    [
+      "toLang2 also matches caption language",
+      { toLang: "en", toLang2: "en-US" },
+    ],
+  ])("skips same-lang subtitles when %s", async (_case, overrides) => {
+    const prev = mockIsSameLang.getMockImplementation();
+    mockIsSameLang.mockImplementation((a, b) => {
+      const norm = (v) =>
+        String(v || "")
+          .toLowerCase()
+          .split("-")[0];
+      return norm(a) === norm(b);
+    });
+    try {
+      create(overrides);
+      await flushPromises();
+      await flushPromises();
+
+      expect(eventsToSubtitles).not.toHaveBeenCalled();
+      expect(mockUiInstances[0].showNotification).toHaveBeenCalledWith(
+        "subtitle_same_lang"
+      );
+    } finally {
+      mockIsSameLang.mockImplementation(prev || (() => false));
+    }
+  });
+
+  test("keeps toLang when caption language is auto even if toLang2 is set", async () => {
+    const prev = mockIsSameLang.getMockImplementation();
+    mockIsSameLang.mockImplementation((a, b) => {
+      const norm = (v) =>
+        String(v || "")
+          .toLowerCase()
+          .split("-")[0];
+      return norm(a) === norm(b);
+    });
+    try {
+      mockAcquire.mockImplementationOnce(async () => ({
+        ...mockResult("video-1"),
+        track: { ...mockTrack, languageCode: "auto" },
+      }));
+      create({
+        toLang: "en",
+        toLang2: "es",
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(eventsToSubtitles).toHaveBeenCalledWith(
+        expect.objectContaining({
+          setting: expect.objectContaining({ toLang: "en" }),
+        })
+      );
+    } finally {
+      mockIsSameLang.mockImplementation(prev || (() => false));
+    }
+  });
+
+  test("starting ASR keeps in-flight smart context running and reuses it without duplicate requests", async () => {
+    const longTranscript = Array.from(
+      { length: 40 },
+      (_, i) => `Synthetic line ${i} discussing NebulaCore architecture.`
+    ).join(" ");
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 5000, text: longTranscript }],
+    });
+
+    let resolveSummary;
+    apiSummarizeContext.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSummary = resolve;
+        })
+    );
+
+    mockDelayAsr = true;
+    create({
+      asrApiSlug: "asr",
+      aiContextSlug: "ai-ctx",
+      transApis: [
+        { apiSlug: "ai-ctx", apiType: "openai", model: "gpt-4o-mini" },
+      ],
+    });
+    await flushPromises();
+    await flushPromises();
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+
+    props().asrActions.start();
+    await flushPromises();
+
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+
+    const asr = mockAsrControllers[0];
+    const ctxPromise = asr.options.getAsrContext(new AbortController().signal);
+    resolveSummary("NebulaCore glossary and topic summary");
+    const ctx = await ctxPromise;
+    expect(ctx.summary).toBe("NebulaCore glossary and topic summary");
+    expect(ctx.basePrompt).toContain("NebulaCore glossary and topic summary");
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+  });
+
+  test("passes AbortSignal to apiSummarizeContext and aborts it on destroy", async () => {
+    const longTranscript = Array.from(
+      { length: 40 },
+      (_, i) => `Synthetic line ${i} discussing NebulaCore architecture.`
+    ).join(" ");
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 5000, text: longTranscript }],
+    });
+
+    let capturedSignal;
+    apiSummarizeContext.mockImplementationOnce(
+      ({ signal }) =>
+        new Promise(() => {
+          capturedSignal = signal;
+        })
+    );
+
+    const provider = create({
+      aiContextSlug: "ai-ctx",
+      transApis: [
+        { apiSlug: "ai-ctx", apiType: "openai", model: "gpt-4o-mini" },
+      ],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal.aborted).toBe(false);
+
+    provider.destroy();
+    expect(capturedSignal.aborted).toBe(true);
+  });
+
+  test("ASR context extracts deduplicated terms from persisted terminologyTables structure", async () => {
+    loadTerminologySnapshot.mockResolvedValueOnce([
+      {
+        id: "tbl_1",
+        name: "Tech",
+        terms: "Alpha,阿尔法\nBeta,贝塔",
+        aiTerms: "Gamma,伽马\nAlpha,重复",
+        normalMatchMode: "auto",
+      },
+    ]);
+    mockDelayAsr = true;
+    create({
+      asrApiSlug: "asr",
+      termsList: ["tbl_1"],
+    });
+    await flushPromises();
+    props().asrActions.start();
+    await flushPromises();
+
+    const asr = mockAsrControllers[0];
+    const ctx = await asr.options.getAsrContext(new AbortController().signal);
+    expect(ctx.basePrompt).toContain("Terms: Alpha, Beta, Gamma");
+    expect(ctx.basePrompt.match(/Alpha/g)).toHaveLength(1);
+  });
+
+  test("ASR context ignores DOM fallback summary when native captions are unavailable", async () => {
+    mockTrack = null;
+    mockAcquire.mockRejectedValue(
+      Object.assign(new Error("empty"), { code: "NO_SUBTITLES" })
+    );
+    mockDocInfo = {
+      title: "No Captions Video",
+      description: "DOM video description",
+      summary: "DOM video description",
+    };
+    mockDelayAsr = true;
+    create({
+      asrApiSlug: "asr",
+      aiContextSlug: "ai-ctx",
+      transApis: [
+        { apiSlug: "ai-ctx", apiType: "openai", model: "gpt-4o-mini" },
+      ],
+    });
+    await flushPromises();
+    props().asrActions.start();
+    await flushPromises();
+
+    const asr = mockAsrControllers[0];
+    const ctx = await asr.options.getAsrContext(new AbortController().signal);
+    expect(ctx.summary).toBe("");
+    expect(ctx.basePrompt).toContain("Title: No Captions Video");
+    expect(ctx.basePrompt).toContain("Description: DOM video description");
+    expect(ctx.basePrompt).not.toContain("Summary:");
+  });
+
+  test("switching aiContextSlug during active ASR resets cached context and re-summarizes with the new model", async () => {
+    const longTranscript = Array.from(
+      { length: 40 },
+      (_, i) => `Transcript line ${i} about distributed consensus.`
+    ).join(" ");
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 5000, text: longTranscript }],
+    });
+    apiSummarizeContext
+      .mockResolvedValueOnce("Summary from model A")
+      .mockResolvedValueOnce("Summary from model B");
+
+    mockDelayAsr = true;
+    const provider = create({
+      asrApiSlug: "asr",
+      aiContextSlug: "ai-ctx-a",
+      transApis: [
+        { apiSlug: "ai-ctx-a", apiType: "openai", model: "model-a" },
+        { apiSlug: "ai-ctx-b", apiType: "openai", model: "model-b" },
+      ],
+    });
+    await flushPromises();
+    await flushPromises();
+    props().asrActions.start();
+    await flushPromises();
+
+    const asr = mockAsrControllers[0];
+    const ctxA = await asr.options.getAsrContext(new AbortController().signal);
+    expect(ctxA.summary).toBe("Summary from model A");
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+
+    provider.updateSetting({ name: "aiContextSlug", value: "ai-ctx-b" });
+    expect(asr.restart).toHaveBeenCalledTimes(1);
+
+    const ctxB = await asr.options.getAsrContext(new AbortController().signal);
+    expect(ctxB.summary).toBe("Summary from model B");
+    expect(ctxB.basePrompt).toContain("Summary from model B");
+    expect(ctxB.basePrompt).not.toContain("Summary from model A");
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(2);
+    expect(apiSummarizeContext.mock.calls[1][0].apiSetting.apiSlug).toBe(
+      "ai-ctx-b"
+    );
+  });
+
+  test("disabling aiContextSlug during active ASR clears old summary instead of injecting stale context", async () => {
+    const longTranscript = Array.from(
+      { length: 40 },
+      (_, i) => `Transcript line ${i} about compilers.`
+    ).join(" ");
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 5000, text: longTranscript }],
+    });
+    apiSummarizeContext.mockResolvedValueOnce("Summary from model A");
+
+    mockDelayAsr = true;
+    const provider = create({
+      asrApiSlug: "asr",
+      aiContextSlug: "ai-ctx-a",
+      transApis: [{ apiSlug: "ai-ctx-a", apiType: "openai", model: "model-a" }],
+    });
+    await flushPromises();
+    await flushPromises();
+    props().asrActions.start();
+    await flushPromises();
+
+    const asr = mockAsrControllers[0];
+    const ctxA = await asr.options.getAsrContext(new AbortController().signal);
+    expect(ctxA.summary).toBe("Summary from model A");
+
+    provider.updateSetting({ name: "aiContextSlug", value: "-" });
+    expect(asr.restart).toHaveBeenCalledTimes(1);
+
+    const ctxOff = await asr.options.getAsrContext(
+      new AbortController().signal
+    );
+    expect(ctxOff.summary).toBe("");
+    expect(ctxOff.basePrompt).not.toContain("Summary from model A");
+    expect(ctxOff.basePrompt).not.toContain("Context:\n");
+  });
+
+  test("active ASR ignores acquirer onState updates and preserves flatEvents snapshot before first translated cue", async () => {
+    // 1) 无原生字幕视频下，ASR 启动后 #getAsrContext() 调用 acquirer.acquire() 不应把原生抓取状态改回 loading
+    mockTrack = null;
+    mockAcquire.mockRejectedValue(
+      Object.assign(new Error("empty"), { code: "NO_SUBTITLES" })
+    );
+    mockDelayAsr = true;
+    const provider1 = create({
+      asrApiSlug: "asr",
+      aiContextSlug: "ai-ctx",
+      transApis: [{ apiSlug: "ai-ctx", apiType: "openai", model: "m" }],
+    });
+    await flushPromises();
+    const ui1 = mockUiInstances[mockUiInstances.length - 1];
+    ui1.updateCaptionFeedback.mockClear();
+    mockAcquire.mockClear();
+
+    props().asrActions.start();
+    await flushPromises();
+
+    expect(ui1.updateCaptionFeedback).not.toHaveBeenCalled();
+    expect(mockAcquire).toHaveBeenCalledTimes(1);
+    provider1.destroy();
+
+    // 2) 原生字幕已拿到 flatEvents 但尚未产出 subtitles 时切入 ASR，应保留 flatEvents 快照避免重复调用 acquire
+    const longTranscript = Array.from(
+      { length: 40 },
+      (_, i) => `Pending translation line ${i}.`
+    ).join(" ");
+    mockTrack = { languageCode: "en", vssId: "a.en", kind: "asr" };
+    mockAcquire.mockResolvedValue(mockResult("video-1"));
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 5000, text: longTranscript }],
+    });
+    apiSubtitle.mockImplementation(() => new Promise(() => {}));
+    apiSummarizeContext.mockResolvedValueOnce("Snapshot context summary");
+
+    create({
+      asrApiSlug: "asr",
+      aiContextSlug: "ai-ctx",
+      transApis: [{ apiSlug: "ai-ctx", apiType: "openai", model: "m" }],
+    });
+    await flushPromises();
+    await flushPromises();
+    mockAcquire.mockClear();
+
+    props().asrActions.start();
+    await flushPromises();
+
+    const asr = mockAsrControllers[mockAsrControllers.length - 1];
+    const ctx = await asr.options.getAsrContext(new AbortController().signal);
+    expect(ctx.summary).toBe("Snapshot context summary");
+    expect(mockAcquire).not.toHaveBeenCalled();
   });
 });

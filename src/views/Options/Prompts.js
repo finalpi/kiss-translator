@@ -7,13 +7,14 @@ import {
   useRef,
   useState,
 } from "react";
-import AddIcon from "@mui/icons-material/Add";
-import ContentCopyIcon from "@mui/icons-material/ContentCopy";
-import DeleteIcon from "@mui/icons-material/Delete";
-import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
-import LockIcon from "@mui/icons-material/Lock";
-import SaveIcon from "@mui/icons-material/Save";
-import TextSnippetIcon from "@mui/icons-material/TextSnippet";
+import {
+  AddIcon,
+  ContentCopyIcon,
+  DeleteIcon,
+  KeyboardArrowDownIcon,
+  SaveIcon,
+  TextSnippetIcon,
+} from "../../components/icons";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import List from "@mui/material/List";
@@ -145,6 +146,8 @@ function getPromptPlaceholders(category) {
     return TRANSLATION_PROMPT_PLACEHOLDERS;
   }
 
+  if (category === PROMPT_CATEGORY_VLM)
+    return [INPUT_PLACE_FROM, INPUT_PLACE_TO, INPUT_PLACE_GLOSSARY];
   return [];
 }
 
@@ -175,7 +178,7 @@ function PromptPlaceholderButtons({ category, disabled, onInsert }) {
   );
 }
 
-function PromptListItem({ prompt, selected, isPreset, onSelect }) {
+function PromptListItem({ prompt, selected, onSelect }) {
   const i18n = useI18n();
 
   return (
@@ -199,11 +202,7 @@ function PromptListItem({ prompt, selected, isPreset, onSelect }) {
           borderRadius: "8px",
         }}
       >
-        {isPreset ? (
-          <LockIcon fontSize="small" color="action" />
-        ) : (
-          <TextSnippetIcon fontSize="small" color="action" />
-        )}
+        <TextSnippetIcon fontSize="small" color="action" />
         <Typography
           sx={{
             minWidth: 0,
@@ -354,6 +353,25 @@ function PromptFields({
         disabled={isPreset}
       />
 
+      {formData.category === PROMPT_CATEGORY_VLM && (
+        <TextField
+          select
+          size="small"
+          label={i18n("image_result_protocol", "图片结果协议")}
+          value={formData.protocol || ""}
+          disabled={isPreset}
+          onChange={(e) =>
+            setFormData((prev) => ({ ...prev, protocol: e.target.value }))
+          }
+        >
+          <MenuItem value="">
+            {i18n("image_protocol_original", "原文文本（兼容）")}
+          </MenuItem>
+          <MenuItem value="image-json">
+            {i18n("image_protocol_json", "结构化图片结果（JSON）")}
+          </MenuItem>
+        </TextField>
+      )}
       {formData.category !== PROMPT_CATEGORY_VLM && (
         <Stack spacing={1}>
           <CodeField
@@ -696,7 +714,6 @@ export default function Prompts() {
                   key={normalizePrompt(prompt).slug}
                   prompt={prompt}
                   selected={normalizePrompt(prompt).slug === selectedPromptSlug}
-                  isPreset={isPresetPromptSlug(normalizePrompt(prompt).slug)}
                   onSelect={() => void handleSelectPrompt(prompt)}
                 />
               ))}
@@ -759,7 +776,7 @@ export default function Prompts() {
                 onClick={() => void handleAddPromptFromTemplate(template)}
                 sx={{ gap: 1 }}
               >
-                <LockIcon fontSize="small" color="action" />
+                <TextSnippetIcon fontSize="small" color="action" />
                 <Box component="span" sx={{ flex: 1 }}>
                   {getPromptDisplayName(template, i18n)}
                 </Box>

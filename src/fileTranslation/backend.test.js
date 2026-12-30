@@ -19,6 +19,9 @@ jest.mock("../providers/backgroundInvocation", () => ({
   invokeBackgroundPlugin: jest.fn(),
 }));
 jest.mock("../localAi/core/inputLimits", () => ({ prepareImage: jest.fn() }));
+jest.mock("./imageDimensions", () => ({
+  imageDecodePlan: jest.fn().mockResolvedValue({ resize: false }),
+}));
 
 jest.mock("webextension-polyfill", () => ({
   runtime: {
@@ -90,6 +93,17 @@ beforeEach(() => {
   });
 });
 
+test("getContext bridges the normalized iconStyle alongside iconColor", async () => {
+  // 未设置 → resolveIconStyle 归一化回落默认档；显式合法值原样透传——
+  // 独立文件翻译页的图标样式消费此通道，不得回落 undefined。
+  const result = await getFileContext();
+  expect(result.iconStyle).toBe("lucide");
+  const previous = await getSettingWithDefault();
+  getSettingWithDefault.mockResolvedValue({ ...previous, iconStyle: "mui" });
+  const next = await getFileContext();
+  expect(next.iconStyle).toBe("mui");
+});
+
 test("DOC bridge consumes a completed owned upload and restricts task and backend", async () => {
   runtimeHost.request.mockResolvedValue({ regions: [], backend: "wasm" });
   const uploads = new Map([
@@ -107,7 +121,7 @@ test("DOC bridge consumes a completed owned upload and restricts task and backen
   await expect(
     executeFileMethod(
       "analyzeLayout",
-      { uploadId: "owned", modelId: "pp-doclayout-v3-onnx", device: "webgpu" },
+      { uploadId: "owned", modelId: "pp-doclayout-v3-onnx", device: "webnn" },
       signal,
       uploads
     )
@@ -142,6 +156,53 @@ test("DOC bridge consumes a completed owned upload and restricts task and backen
       uploads
     )
   ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+});
+
+test("DOC bridge uses the backend saved on the selected layout service", async () => {
+  getSettingWithDefault.mockResolvedValue({
+    transApis: [
+      {
+        apiSlug: "Layout",
+        apiType: "LocalAI",
+        modelRef: "pp-doclayout-v3-onnx",
+        device: "webgpu",
+        enabledCapabilities: ["analyzeLayout"],
+      },
+    ],
+  });
+  runtimeHost.request.mockResolvedValue({ regions: [], backend: "webgpu" });
+  const uploads = new Map([
+    [
+      "owned",
+      {
+        received: 3,
+        size: 3,
+        type: "image/png",
+        chunks: [new Uint8Array([1, 2, 3])],
+      },
+    ],
+  ]);
+  const signal = new AbortController().signal;
+  await expect(
+    executeFileMethod(
+      "analyzeLayout",
+      { uploadId: "owned", serviceId: "Layout", device: "wasm" },
+      signal,
+      uploads
+    )
+  ).resolves.toMatchObject({ backend: "webgpu" });
+  expect(runtimeHost.request).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      service: "doc",
+      method: "analyze",
+      payload: {
+        blob: expect.any(Blob),
+        modelRef: "pp-doclayout-v3-onnx",
+        loadSpec: { device: "webgpu" },
+      },
+    }),
+    { signal }
+  );
 });
 
 test("document decision bridge accepts bounded evidence with backend-owned instructions", async () => {
@@ -190,7 +251,7 @@ test("layout instance routing preserves real polygons and never trusts webpage m
           apiVersion: 1,
           source: { pluginId: "test-plugin" },
           settings: [],
-          implementation: { kind: "script" },
+          implementation: { kind: "declarative" },
           capabilities: {
             analyzeLayout: { handler: "layout", outputModes: ["complete"] },
           },
@@ -319,7 +380,7 @@ test("file context exposes plugin preset identities without prompt bodies or cre
     apiVersion: 1,
     id: "vision",
     source: { pluginId: "test-plugin", serviceId: "vision" },
-    implementation: { kind: "script" },
+    implementation: { kind: "declarative" },
     capabilities: { parseImage: { handler: "parseImage" } },
     settings: [],
     defaultPrompts: {
@@ -717,7 +778,7 @@ function imageService(id, capabilities) {
     provider: {
       apiVersion: 1,
       source: { pluginId: "test-plugin" },
-      implementation: { kind: "script" },
+      implementation: { kind: "declarative" },
       settings: [],
       capabilities,
     },
@@ -911,4 +972,94 @@ test("page width merges with existing reader settings in storage", async () => {
       themeId: "sepia",
     },
   });
+});
+
+test.each(["image", "pdf"])(
+  "%s doc recognition accepts translation-only output through the shared contract",
+  async (kind) => {
+    getSettingWithDefault.mockResolvedValue({
+      transApis: [
+        imageService("vision", {
+          parseImage: { handler: "parse", includesTranslation: true },
+        }),
+      ],
+      prompts: [],
+      fileTranslateSetting: { [kind]: { fromLang: "auto", toLang: "zh-CN" } },
+    });
+    prepareImage.mockResolvedValue({
+      blob: new Blob(["image"]),
+      original: { width: 200, height: 100 },
+      size: { width: 100, height: 50 },
+    });
+    invokeBackgroundPlugin.mockClear();
+    invokeBackgroundPlugin.mockReturnValue(
+      recognitionInvocation(
+        Promise.resolve({
+          format: "text",
+          translation: {
+            text: "译文",
+            targetLanguage: "ZH_cn",
+            format: "text",
+          },
+        })
+      )
+    );
+    const result = await executeFileMethod(
+      "recognizeImage",
+      {
+        kind,
+        uploadId: "owned",
+        serviceId: "vision",
+        capability: "parseImage",
+        promptSlug: "vlm-image-translation",
+      },
+      new AbortController().signal,
+      ownedImage()
+    );
+    expect(result.text).toBeUndefined();
+    expect(result.items).toEqual([
+      expect.objectContaining({
+        text: "",
+        translation: "译文",
+        translationLanguage: "ZH_cn",
+        poly: null,
+      }),
+    ]);
+    expect(invokeBackgroundPlugin.mock.calls[0][2]).toMatchObject({
+      sourceLanguage: "auto",
+      targetLanguage: "zh-CN",
+      protocol: "image-json",
+    });
+  }
+);
+
+test("old file pages keep source requests but cannot mislabel structured responses as source text", async () => {
+  getSettingWithDefault.mockResolvedValue({
+    transApis: [
+      imageService("vision", {
+        parseImage: { handler: "parse", includesTranslation: true },
+      }),
+    ],
+    prompts: [],
+  });
+  prepareImage.mockResolvedValue({
+    blob: new Blob(["image"]),
+    original: { width: 100, height: 50 },
+    size: { width: 100, height: 50 },
+  });
+  invokeBackgroundPlugin.mockClear();
+  await expect(
+    executeFileMethod(
+      "recognizeImage",
+      {
+        uploadId: "owned",
+        serviceId: "vision",
+        capability: "parseImage",
+        promptSlug: "vlm-image-bilingual",
+      },
+      new AbortController().signal,
+      ownedImage()
+    )
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  expect(invokeBackgroundPlugin).not.toHaveBeenCalled();
 });

@@ -3,10 +3,7 @@ import { createRoot } from "react-dom/client";
 import { Simulate } from "react-dom/test-utils";
 import ProviderPlugins from "./ProviderPlugins";
 import { AlertProvider } from "../../hooks/Alert";
-import {
-  readProviderDirectory,
-  readProviderFile,
-} from "../../providers/package";
+import { readProviderFile } from "../../providers/package";
 import {
   listProviderPackages,
   saveProviderPackage,
@@ -55,13 +52,18 @@ jest.mock("../../providers/packageStore", () => ({
   subscribeProviderPackageChanges: () => () => {},
 }));
 jest.mock("../../providers/package", () => ({
-  readProviderDirectory: jest.fn(),
   readProviderFile: jest.fn(),
 }));
 jest.mock("../../providers/packageFingerprint", () => ({
   packageFingerprint: jest.fn(async () => "fingerprint"),
 }));
 jest.mock("../../components/ApiProviderIcon", () => () => null);
+jest.mock(
+  "react-markdown",
+  () =>
+    ({ children }) =>
+      children
+);
 
 const pack = (version = "1.0.0", id = "example-plugin") => ({
   id,
@@ -92,7 +94,6 @@ beforeEach(() => {
   mockSetting.uiLang = "zh";
   mockSetting.providerPlugins = [];
   mockConfirm.mockResolvedValue(true);
-  readProviderDirectory.mockResolvedValue(pack());
   readProviderFile.mockResolvedValue({ ...pack(), source: { kind: "file" } });
   container = document.createElement("div");
   document.body.append(container);
@@ -112,6 +113,47 @@ async function render() {
     )
   );
 }
+
+test("plugin service table shows template image features without adopting instance features", async () => {
+  const current = pack();
+  current.manifest.freeTier = "free";
+  current.manifest.services[0].capabilities = {
+    parseImage: {
+      handler: "parseImage",
+      includesTranslation: true,
+    },
+  };
+  mockPackages = [current];
+  mockSetting.transApis = [
+    {
+      apiSlug: "old",
+      provider: {
+        source: { pluginId: current.id },
+        capabilities: { parseImage: { includesLayout: true } },
+      },
+    },
+  ];
+  const original = JSON.stringify(mockSetting);
+  await render();
+  expect(container.textContent).toContain("免费");
+  expect(
+    container.querySelector(".MuiChip-colorSuccess").parentElement.textContent
+  ).toContain("Example plugin · 1.0.0");
+  expect(container.textContent).not.toContain("附带译文");
+  await act(async () => {
+    Simulate.mouseOver(container.querySelector('table span[tabindex="0"]'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
+  expect(document.querySelector('[role="tooltip"]').textContent).toContain(
+    "附带译文：支持"
+  );
+  expect(document.querySelector('[role="tooltip"]').textContent).toContain(
+    "附带布局：未声明支持"
+  );
+  expect(mockUpdateSetting).not.toHaveBeenCalled();
+  expect(JSON.stringify(mockSetting)).toBe(original);
+  mockSetting.transApis = [];
+});
 
 test.each([
   ["empty", [], [], true],
@@ -157,8 +199,34 @@ test.each([
   }
 );
 
+test("an official update displays its free tier after the update badge before installation", async () => {
+  const old = pack("1.2.1", "openrouter");
+  mockPackages = [old];
+  const entry = {
+    id: old.id,
+    name: "OpenRouter",
+    version: "1.2.4",
+    apiVersion: 1,
+    capabilities: ["chat"],
+    freeTier: "some-models",
+  };
+  loadPluginDirectory.mockImplementation(async (kind) =>
+    kind === "official" ? { plugins: [entry] } : { items: [], total_count: 0 }
+  );
+
+  await render();
+
+  const title = container.querySelector(
+    "section .MuiChip-colorInfo"
+  ).parentElement;
+  expect(title.textContent).toContain(
+    "Example plugin · 1.2.1有更新 · 1.2.4部分模型免费"
+  );
+});
+
 test("old local examples merge into the official list and explicit updates retain service snapshots", async () => {
   const old = pack("1.2.1", "deepseek");
+  old.manifest.freeTier = "free";
   mockPackages = [old];
   const entry = {
     id: old.id,
@@ -173,8 +241,8 @@ test("old local examples merge into the official list and explicit updates retai
   const updated = {
     ...pack("1.2.2", old.id),
     source: {
-      kind: "zip",
-      url: "https://raw.githubusercontent.com/fishjar/kiss-translator-plugins/dist/deepseek/1.2.2.zip",
+      kind: "json",
+      url: "https://raw.githubusercontent.com/fishjar/kiss-translator-plugins/dist/deepseek/1.2.2.json",
       archiveSha256: "a".repeat(64),
     },
   };
@@ -193,6 +261,12 @@ test("old local examples merge into the official list and explicit updates retai
   await render();
   const sections = container.querySelectorAll("section");
   expect(sections[0].textContent).toContain("Example plugin");
+  const title = sections[0].querySelector(
+    ".MuiChip-colorSuccess"
+  ).parentElement;
+  expect(title.textContent).toContain(
+    "Example plugin · 1.2.1有更新 · 1.2.2免费"
+  );
   expect(sections[1].textContent).not.toContain("Example plugin");
   await act(async () =>
     [...sections[0].querySelectorAll("button")]
@@ -255,42 +329,41 @@ async function choose(label) {
 
 test("folder picker resets so the same directory can be selected again", async () => {
   await render();
-  expect(input("导入文件夹").hasAttribute("webkitdirectory")).toBe(true);
+  expect(input("导入 JSON").accept).toContain(".json");
   const target = {
-    files: [{ webkitRelativePath: "example/manifest.json" }],
+    files: [{ name: "manifest.json" }],
     value: "chosen",
   };
-  await act(async () => Simulate.change(input("导入文件夹"), { target }));
+  await act(async () => Simulate.change(input("导入 JSON"), { target }));
   expect(target.value).toBe("");
   expect(saveProviderPackage).toHaveBeenCalledTimes(1);
   expect(mockConfirm).toHaveBeenCalledWith(
     expect.objectContaining({ confirmText: "安装插件" })
   );
-  await choose("导入文件夹");
-  expect(readProviderDirectory).toHaveBeenCalledTimes(2);
+  await choose("导入 JSON");
+  expect(readProviderFile).toHaveBeenCalledTimes(2);
   expect(mockUpdateSetting).toHaveBeenCalledTimes(2);
 });
 
-test("local plugins offer both update formats and display folder source and missing-template instructions", async () => {
-  mockPackages = [pack()];
+test("local plugins offer JSON update and display local JSON source and missing-template instructions", async () => {
+  mockPackages = [{ ...pack(), source: { kind: "file" } }];
   mockSetting.providerPlugins = [
-    { pluginId: "missing", version: "1.0.0", source: { kind: "directory" } },
+    { pluginId: "missing", version: "1.0.0", source: { kind: "file" } },
   ];
   await render();
-  expect(input("选择更新 ZIP").accept).toBe(".zip");
-  expect(input("选择更新文件夹").hasAttribute("webkitdirectory")).toBe(true);
-  expect(container.textContent).toContain("本地文件夹");
-  expect(container.textContent).toContain("请重新导入原 ZIP 包或插件文件夹");
-  readProviderDirectory.mockResolvedValue(pack("1.0.1"));
-  await choose("选择更新文件夹");
-  expect(saveProviderPackage).toHaveBeenCalledWith(
-    expect.objectContaining({ source: { kind: "directory" } })
+  expect(input("选择新版 JSON").accept).toContain(".json");
+  expect(container.textContent).toContain("本地 JSON 文件");
+  expect(container.textContent).toContain(
+    "请重新导入对应的单文件声明式 JSON 插件"
   );
   readProviderFile.mockResolvedValue({
     ...pack("1.0.1"),
     source: { kind: "file" },
   });
-  await choose("选择更新 ZIP");
+  await choose("选择新版 JSON");
+  expect(saveProviderPackage).toHaveBeenCalledWith(
+    expect.objectContaining({ source: { kind: "file" } })
+  );
   expect(readProviderFile).toHaveBeenCalledTimes(1);
 });
 
@@ -299,21 +372,26 @@ test.each([
   ["1.0.0", "example-plugin", "无需更新"],
   ["0.9.0", "example-plugin", "提高 Manifest 版本"],
 ])(
-  "folder update enforces plugin identity and version: %s %s",
+  "local JSON update enforces plugin identity and version: %s %s",
   async (version, id, message) => {
-    mockPackages = [pack()];
-    readProviderDirectory.mockResolvedValue(pack(version, id));
+    mockPackages = [{ ...pack(), source: { kind: "file" } }];
+    readProviderFile.mockResolvedValue({
+      ...pack(version, id),
+      source: { kind: "file" },
+    });
     await render();
-    await choose("选择更新文件夹");
+    await choose("选择新版 JSON");
     expect(container.textContent).toContain(message);
     expect(saveProviderPackage).not.toHaveBeenCalled();
   }
 );
 
 test("changed content at the same version is rejected", async () => {
-  mockPackages = [{ ...pack(), integrity: "old-fingerprint" }];
+  mockPackages = [
+    { ...pack(), source: { kind: "file" }, integrity: "old-fingerprint" },
+  ];
   await render();
-  await choose("选择更新文件夹");
+  await choose("选择新版 JSON");
   expect(container.textContent).toContain("不能覆盖同版本内容");
   expect(saveProviderPackage).not.toHaveBeenCalled();
 });
@@ -322,10 +400,10 @@ test("declining installation and cancelling the picker do not persist", async ()
   mockConfirm.mockResolvedValue(false);
   await render();
   await act(async () =>
-    Simulate.change(input("导入文件夹"), { target: { files: [], value: "" } })
+    Simulate.change(input("导入 JSON"), { target: { files: [], value: "" } })
   );
-  expect(readProviderDirectory).not.toHaveBeenCalled();
-  await choose("导入文件夹");
+  expect(readProviderFile).not.toHaveBeenCalled();
+  await choose("导入 JSON");
   expect(mockConfirm).toHaveBeenCalledTimes(1);
   expect(saveProviderPackage).not.toHaveBeenCalled();
   expect(mockUpdateSetting).not.toHaveBeenCalled();
@@ -478,7 +556,7 @@ test("interface previews expand independently and copy declared templates withou
       "聚合翻译提示词",
       "词典提示词",
       "字幕提示词",
-      "图片识别提示词",
+      "视觉解析提示词",
     ]);
     const fields = [...preview.querySelectorAll("textarea")].filter(
       (item) => !item.getAttribute("aria-hidden")
@@ -550,7 +628,9 @@ test("missing local templates do not expose previews even for prompt capabilitie
     },
   ];
   await render();
-  expect(container.textContent).toContain("请重新导入原 ZIP 包或插件文件夹");
+  expect(container.textContent).toContain(
+    "请重新导入对应的单文件声明式 JSON 插件"
+  );
   expect(container.textContent).not.toContain("预览提示词");
 });
 
@@ -559,7 +639,7 @@ test("installation needs only the normal install confirmation", async () => {
     mockPackages = [value];
   });
   await render();
-  await choose("导入文件夹");
+  await choose("导入 JSON");
   expect(saveProviderPackage).toHaveBeenCalledTimes(1);
   expect(mockConfirm).toHaveBeenCalledWith(
     expect.objectContaining({ confirmText: "安装插件" })
@@ -593,10 +673,13 @@ test("uninstall is confirmed through MUI hook and retains service snapshots", as
 });
 
 test("updates use the normal confirmation", async () => {
-  mockPackages = [pack()];
-  readProviderDirectory.mockResolvedValue(pack("1.0.1"));
+  mockPackages = [{ ...pack(), source: { kind: "file" } }];
+  readProviderFile.mockResolvedValue({
+    ...pack("1.0.1"),
+    source: { kind: "file" },
+  });
   await render();
-  await choose("选择更新文件夹");
+  await choose("选择新版 JSON");
   expect(mockConfirm).toHaveBeenCalledWith(
     expect.objectContaining({ confirmText: "更新插件" })
   );
@@ -605,12 +688,10 @@ test("updates use the normal confirmation", async () => {
 
 test("incompatible stored plugins show a warning and keep uninstall available", async () => {
   const plugin = pack();
-  plugin.manifest.minHostVersion = "999999.0.0";
+  plugin.manifest.apiVersion = 99;
   mockPackages = [plugin];
   await render();
-  expect(container.textContent).toContain(
-    "Requires KISS Translator 999999.0.0"
-  );
+  expect(container.textContent).toContain("Unsupported plugin API 99");
   const uninstall = [...container.querySelectorAll("button")].find(
     (button) => button.textContent === "卸载插件"
   );
@@ -626,13 +707,13 @@ test("plugin metadata and controls follow UI language changes without rewriting 
   mockPackages = [installed];
   mockSetting.uiLang = "en";
   await render();
-  expect(container.textContent).toContain("Import ZIP");
+  expect(container.textContent).toContain("Import JSON");
   expect(container.textContent).toContain("OpenAI-compatible example");
   expect(container.textContent).toContain("Text generation and translation");
   expect(container.textContent).not.toMatch(/[一-龥]/);
   mockSetting.uiLang = "zh_TW";
   await render();
-  expect(container.textContent).toContain("匯入 ZIP");
+  expect(container.textContent).toContain("匯入 JSON");
   expect(container.textContent).toContain("文字生成");
   expect(installed.manifest.services[0].name).toBe("文本生成与翻译");
   expect(mockUpdateSetting).not.toHaveBeenCalled();

@@ -6,9 +6,17 @@ import {
 import { logger } from "../libs/log.js";
 import { normalizeLanguageCode } from "../libs/language.js";
 import { intelligentSentenceBreak } from "./sentenceBreaker.js";
-import { isNonSpeechSegment } from "./subtitleTextClassification.js";
+import {
+  isCensoredBracketContent,
+  isNonSpeechSegment,
+  splitSubtitleWords,
+} from "./subtitleTextClassification.js";
 
 const NO_SPACE_LANGUAGES = ["zh", "ja", "ko", "th", "lo", "km", "my"];
+
+export function isAsrCaptionTrack(track) {
+  return track?.kind === "asr" || String(track?.vssId || "").startsWith("a.");
+}
 
 /**
  * YouTube 字幕文本处理层。
@@ -55,7 +63,7 @@ export function cleanTimedText(utf8 = "") {
  * 无安全分词边界或无有效时长时保持原片段。
  */
 function expandCoarseTimedText(text, start, end) {
-  const words = text.split(" ").filter(Boolean);
+  const words = splitSubtitleWords(text);
   if (words.length < 2 || !Number.isFinite(end) || end <= start) return null;
 
   const totalWeight = words.reduce((total, word) => total + word.length, 0);
@@ -112,7 +120,11 @@ function findNextEffectiveEventStart(
  * @param {string} [fromLang="auto"] 字幕源语言代码。
  * @returns {{events:Array<object>, flatEvents:Array<object>, filteredNonSpeechCount:number}}
  */
-export function prepareTimedTextEvents(rawEvents = [], fromLang = "auto") {
+export function prepareTimedTextEvents(
+  rawEvents = [],
+  fromLang = "auto",
+  { isAsr = false } = {}
+) {
   const sourceEvents = Array.isArray(rawEvents) ? rawEvents : [];
   const canExpandCoarseText = !NO_SPACE_LANGUAGES.some((lang) =>
     String(fromLang).startsWith(lang)
@@ -157,8 +169,56 @@ export function prepareTimedTextEvents(rawEvents = [], fromLang = "auto") {
     events.push(canonicalEvent);
     lastVisibleEventKey = eventKey;
 
-    for (let index = 0; index < normalizedSegs.length; index += 1) {
-      const { utf8 = "", tOffsetMs = 0 } = normalizedSegs[index];
+    // Group fragments that cannot be timed separately. Keep explicit timing
+    // boundaries and the original whitespace of inline caption fragments.
+    const timedSegs = [];
+    for (const [segIndex, seg] of normalizedSegs.entries()) {
+      const previous = timedSegs[timedSegs.length - 1];
+      const offset =
+        seg.tOffsetMs == null
+          ? (previous?.tOffsetMs ?? 0)
+          : Number(seg.tOffsetMs) || 0;
+      const rawText = String(rawSegs[segIndex]?.utf8 ?? "");
+      const hasAsrConfidence = Object.prototype.hasOwnProperty.call(
+        seg,
+        "acAsrConf"
+      );
+      const nonSpeech = isNonSpeechSegment(seg.utf8);
+      if (!isLineBreak && previous?.tOffsetMs === offset) {
+        if (!seg.utf8) {
+          if (canExpandCoarseText && !previous.nonSpeech) {
+            previous.rawText += rawText;
+          }
+          continue;
+        }
+        if (nonSpeech) {
+          filteredNonSpeechCount += 1;
+          continue;
+        }
+        if (previous.nonSpeech || !previous.utf8) {
+          if (previous.nonSpeech) filteredNonSpeechCount += 1;
+          timedSegs.pop();
+        } else {
+          const isAsrFragment =
+            isAsr || previous.hasAsrConfidence || hasAsrConfidence;
+          const separator = canExpandCoarseText && isAsrFragment ? " " : "";
+          previous.rawText += separator + rawText;
+          previous.utf8 = cleanTimedText(previous.rawText);
+          previous.hasAsrConfidence ||= hasAsrConfidence;
+          continue;
+        }
+      }
+      timedSegs.push({
+        utf8: seg.utf8,
+        tOffsetMs: offset,
+        rawText,
+        hasAsrConfidence,
+        nonSpeech,
+      });
+    }
+
+    for (let index = 0; index < timedSegs.length; index += 1) {
+      const { utf8, tOffsetMs, hasAsrConfidence, nonSpeech } = timedSegs[index];
       const text = cleanTimedText(utf8);
       const start = tStartMs + (Number(tOffsetMs) || 0);
 
@@ -168,7 +228,7 @@ export function prepareTimedTextEvents(rawEvents = [], fromLang = "auto") {
         continue;
       }
 
-      if (isNonSpeechSegment(text)) {
+      if (nonSpeech) {
         // 在声音说明开始处结束前一个语音片段，保留真实静音间隔供后续断句判断。
         flushBuffer(start);
         filteredNonSpeechCount += 1;
@@ -177,9 +237,9 @@ export function prepareTimedTextEvents(rawEvents = [], fromLang = "auto") {
 
       flushBuffer(start);
       const nextOffset =
-        index === normalizedSegs.length - 1
+        index === timedSegs.length - 1
           ? dDurationMs
-          : Number(normalizedSegs[index + 1]?.tOffsetMs) || 0;
+          : Number(timedSegs[index + 1]?.tOffsetMs) || 0;
       const declaredEnd = tStartMs + nextOffset;
       const nextEventStart = findNextEffectiveEventStart(
         sourceEvents,
@@ -188,15 +248,12 @@ export function prepareTimedTextEvents(rawEvents = [], fromLang = "auto") {
         start
       );
       const effectiveEnd =
-        index === normalizedSegs.length - 1 &&
+        index === timedSegs.length - 1 &&
         Number.isFinite(nextEventStart) &&
         nextEventStart > start
           ? Math.min(declaredEnd, nextEventStart)
           : declaredEnd;
-      const isAsrSegment = Object.prototype.hasOwnProperty.call(
-        normalizedSegs[index],
-        "acAsrConf"
-      );
+      const isAsrSegment = isAsr || hasAsrConfidence;
       const expanded =
         isAsrSegment && canExpandCoarseText && text.includes(" ")
           ? expandCoarseTimedText(text, start, effectiveEnd)
@@ -208,7 +265,7 @@ export function prepareTimedTextEvents(rawEvents = [], fromLang = "auto") {
       }
 
       buffer = { text, start };
-      if (index === normalizedSegs.length - 1) {
+      if (index === timedSegs.length - 1) {
         buffer.end = tStartMs + dDurationMs;
       }
     }
@@ -255,12 +312,65 @@ export function isQualityPoor(
   return longLinesCount / lines.length > percentageThreshold;
 }
 
+// 声音说明也可能按词拆开。对没有闭合的括号只向前查看一行（默认 15 个词），避免反复扫描整条轨道。
+function findInlineBracketEnd(events, start, timeout) {
+  const closers = [];
+  const parts = [];
+  for (let i = start; i < events.length && i < start + 15; i++) {
+    if (i > start && events[i].start - events[i - 1].end > timeout) break;
+    const text = events[i].text || "";
+    for (let pos = 0; pos < text.length; pos++) {
+      const bracket = text[pos];
+      if (bracket === "(" || bracket === "[") {
+        closers.push(bracket === "(" ? ")" : "]");
+        continue;
+      }
+      if (bracket !== ")" && bracket !== "]") continue;
+      if (closers.pop() !== bracket) return -1;
+      if (closers.length) continue;
+
+      parts.push(text.slice(0, pos));
+      const content = parts.join(" ").slice(1).trim();
+      // 脏话占位符（如 `[ __ ]`、`[***]`）属于行内语音词，不应触发新行断句，
+      // 即使后面紧跟冒号（如 `He said [ __ ]: here we go.`）也不能误判为说话人标记。
+      if (bracket === "]" && isCensoredBracketContent(content)) return i;
+      const next = events[i + 1];
+      let suffix = text.slice(pos + 1);
+      if (!suffix.trim() && next && next.start - events[i].end <= timeout) {
+        suffix = ` ${next.text || ""}`;
+      }
+      if (/^\s*[:：]/.test(suffix)) return -1; // [A]: 是说话人标记。
+      // 没有冒号时只把句首形式视作新说话人；如 [A] and [B] 中的小写续文仍接在上一句。
+      if (
+        bracket === "]" &&
+        /^(?:\p{Nd}+\p{L}?|\p{Lu})$/u.test(content) &&
+        /^\s+(?:(?:[\p{Quotation_Mark}…¿¡]|\.{3})\s*)*(?!\p{Lowercase})[\p{L}\p{Nd}]/u.test(
+          suffix
+        )
+      ) {
+        return -1;
+      }
+      // 加号也常出现在声音说明中。用 0 代表每个变量或数值，只接受由这些操作数组成的简单算式。
+      const operands = content
+        .replace(/\p{Nd}+(?:[.,]\p{Nd}+)?/gu, "0")
+        .replace(/0?[a-zA-Z\p{Script=Greek}]/gu, "0");
+      const isMath =
+        /(?!\+)\p{Sm}/u.test(content) ||
+        /^[+-]?0(?:\s*[-+*/^]\s*[+-]?0)*$/.test(operands);
+      return isMath ? i : -1;
+    }
+    parts.push(text);
+  }
+  return -1;
+}
+
 /**
  * 核心断句分行状态机算法，主要用于英文和欧系空格分隔语系。
  *
  * @param {object} [param0={}] 参数对象。
  * @param {Array<object>} param0.flatEvents 展平后的字幕事件流。
  * @param {boolean} [param0.usePause=false] 是否启用弱暂停和逻辑连词辅助断行。
+ * @param {boolean} [param0.usePauseWords=true] 是否按英文连词断行，仅在 usePause 时生效。
  * @param {number} [param0.timeout=1000] 单词间静音间隔断行阈值，单位毫秒。
  * @param {number} [param0.maxWords=15] 单行最大单词数。
  * @param {number} [param0.maxDurationMs=10000] 单行最大持续时间，单位毫秒。
@@ -269,6 +379,7 @@ export function isQualityPoor(
 export function processSubtitles({
   flatEvents,
   usePause = false,
+  usePauseWords = true,
   timeout = 1000,
   maxWords = 15,
   maxDurationMs = 10000,
@@ -331,14 +442,12 @@ export function processSubtitles({
   let currentBuffer = [];
   let bufferWordCount = 0;
   let bufferLength = 0;
+  let inlineBracketEnd = -1;
 
   const flushBuffer = () => {
     if (currentBuffer.length > 0) {
       sentences.push({
-        text: currentBuffer
-          .map((s) => s.text)
-          .join(" ")
-          .trim(),
+        text: currentBuffer.map((s) => s.text).join(" "),
         start: currentBuffer[0].start,
         end: currentBuffer[currentBuffer.length - 1].end,
       });
@@ -348,9 +457,14 @@ export function processSubtitles({
     bufferLength = 0;
   };
 
-  flatEvents.forEach((segment) => {
+  flatEvents.forEach((segment, index) => {
     if (!segment.text) return;
 
+    let startsWithSign = segment.text.startsWith("♪");
+    if (index > inlineBracketEnd && /^[[(]/.test(segment.text)) {
+      inlineBracketEnd = findInlineBracketEnd(flatEvents, index, timeout);
+      startsWithSign = inlineBracketEnd < 0;
+    }
     const lastSegment = currentBuffer[currentBuffer.length - 1];
 
     if (lastSegment) {
@@ -363,32 +477,62 @@ export function processSubtitles({
         bufferLength + 1 + segment.text.length > maxChars;
       const isWordLimitExceeded =
         (usePause || isPauseOfSentence) && bufferWordCount >= maxWords;
-      const startsWithSign = /^[[(♪]/.test(segment.text);
+      // 语音识别的对齐词可能带前导空格（如 " but"），仅匹配时去掉，不改原文。
       const startsWithPauseWord =
         usePause &&
-        groupedPauseWords["1"].has(segment.text.toLowerCase().split(" ")[0]) &&
+        usePauseWords &&
+        groupedPauseWords["1"].has(
+          segment.text.trimStart().toLowerCase().split(/\s+/)[0]
+        ) &&
         currentBuffer.length > 1;
+      // 二次切分时避免产生 start === end 的字幕：
+      // 零时长的词（句中或句末）在上一行放得下时（不超字符数、词数、时长，也没有静音间隔）并入上一行，
+      // 不再按连词等条件断开；放不下就照常断行，由它开始下一行。
+      // 当前行还没有有效时长（只含零时长的词）时不断开，让它并入下一个有时长的词。
+      const isZeroDuration = segment.end <= segment.start;
+      const fitsPreviousLine =
+        !isTimeout &&
+        !isDurationExceeded &&
+        !isLengthExceeded &&
+        !isWordLimitExceeded;
+      const hasNoValidInterval = lastSegment.end <= currentBuffer[0].start;
+      const keepsZeroDurationAttached =
+        usePause &&
+        ((isZeroDuration && fitsPreviousLine) || hasNoValidInterval);
 
       if (
-        isEndOfSentence ||
-        isTimeout ||
-        isDurationExceeded ||
-        isLengthExceeded ||
-        isWordLimitExceeded ||
-        startsWithSign ||
-        startsWithPauseWord
+        !keepsZeroDurationAttached &&
+        (isEndOfSentence ||
+          isTimeout ||
+          isDurationExceeded ||
+          isLengthExceeded ||
+          isWordLimitExceeded ||
+          startsWithSign ||
+          startsWithPauseWord)
       ) {
         flushBuffer();
       }
     }
 
     currentBuffer.push(segment);
-    bufferWordCount += segment.text.split(/\s+/).length;
+    bufferWordCount += splitSubtitleWords(segment.text).length;
     bufferLength += segment.text.length + (currentBuffer.length > 1 ? 1 : 0);
   });
 
   flushBuffer();
 
+  if (usePause && sentences.length >= 2) {
+    const tail = sentences[sentences.length - 1];
+    const previous = sentences[sentences.length - 2];
+    if (tail.end <= tail.start && previous.end > previous.start) {
+      // 末尾没有下一行可接收零时长的词。允许上一行超出字数上限，保留其原有时间范围。
+      previous.text += ` ${tail.text}`;
+      sentences.pop();
+    }
+  }
+  for (const sentence of sentences) {
+    sentence.text = sentence.text.trim();
+  }
   return sentences;
 }
 
@@ -464,17 +608,37 @@ export function formatSubtitles(
     return subtitles;
   }
 
-  let subtitles = processSubtitles({
-    flatEvents,
-    maxChars: longSentenceThreshold,
-  });
+  // 首轮不限制字符数：若在此处按 longSentenceThreshold 硬截断，
+  // 超长句会在任意词后被切开，下面按连词和词数的二次切分将永远不会触发。
+  // 多个事件组成的超长句，字符上限由二次切分的 maxChars 保证。
+  let subtitles = processSubtitles({ flatEvents });
 
   const result = [];
+  let cursor = 0;
   for (const sub of subtitles) {
+    // 只含空白的事件不改变 trim 后的文本，跳过它们，避免被算进本句。
+    while (cursor < flatEvents.length && !flatEvents[cursor].text?.trim()) {
+      cursor++;
+    }
+    // 首轮句子由 flatEvents 中连续的非空事件按顺序组成，这里按顺序取回，
+    // 避免按时间区间筛选时漏掉零时长事件或重复收录时间重叠的事件。
+    // 文本逐个累加（与 flushBuffer 的 join(" ") 等价），长度够了才比较，避免每次重新拼接。
+    // 句中只含空白的事件参与文本比对，但不交给二次切分，否则会切出空行。
+    const subEvents = [];
+    let joined = "";
+    let joinedCount = 0;
+    while (
+      cursor < flatEvents.length &&
+      !(joined.length >= sub.text.length && joined.trim() === sub.text)
+    ) {
+      const event = flatEvents[cursor++];
+      if (event.text) {
+        joined = joinedCount++ ? `${joined} ${event.text}` : event.text;
+        if (event.text.trim()) subEvents.push(event);
+      }
+    }
+
     if (sub.text.length > longSentenceThreshold) {
-      const subEvents = flatEvents.filter(
-        (e) => e.start >= sub.start && e.start < sub.end
-      );
       if (subEvents.length > 1) {
         logger
           .child("subtitle")
@@ -485,6 +649,8 @@ export function formatSubtitles(
         const reProcessed = processSubtitles({
           flatEvents: subEvents,
           usePause: true,
+          // 连词词库只有英文，其他空格分隔语言只按词数和字符数切分。
+          usePauseWords: !lang || lang.toLowerCase().startsWith("en"),
           maxChars: longSentenceThreshold,
         });
         result.push(...reProcessed);
@@ -540,6 +706,7 @@ export function builtinSegment(events, flatEvents, fromLang, setting = {}) {
     fromLang,
     mode: setting.useAlgorithmBreaker,
     longSentenceThreshold: setting.longSentenceThreshold,
+    isAsr: Boolean(setting.isAsrTrack),
   });
 }
 
@@ -552,6 +719,7 @@ export function runBuiltinSegmentation({
   fromLang = "auto",
   mode = "rule",
   longSentenceThreshold = 120,
+  isAsr = false,
 } = {}) {
   const toCues = (items) =>
     (items || []).map((item) => ({
@@ -567,6 +735,8 @@ export function runBuiltinSegmentation({
       .debug("Youtube Provider: Sentence break mode: STATISTICAL");
     const result = algorithmicSegment(events, {
       maxChars: longSentenceThreshold,
+      fromLang,
+      isAsr,
     });
     if (result?.length) return toCues(result);
     logger
@@ -624,7 +794,10 @@ export function splitEventsIntoChunks(flatEvents, chunkLength = 1000) {
 
     const isLastEvent = i === flatEvents.length - 1;
     if (!isLastEvent && currentChunkTextLength >= preferredBoundaryLength) {
-      const isEndOfSentence = /[.?!…\])]$/.test(event.text);
+      // 只有句末标点（含中日文句末标点，可带闭合引号或括号）才算句末；单独的 ")" 或 "]"（如 f(x)）不算。
+      const isEndOfSentence = /[。！？.?!…][”’"'」』】）》\])]*$/.test(
+        event.text
+      );
       const nextEvent = flatEvents[i + 1];
       const pauseDuration = nextEvent.start - event.end;
       if (isEndOfSentence || pauseDuration > PAUSE_THRESHOLD_MS) {

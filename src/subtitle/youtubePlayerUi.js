@@ -2,6 +2,11 @@ import { APP_NAME } from "../config";
 import DomManager from "../libs/domManager.js";
 import { createLogoSVG } from "../libs/svg.js";
 import { Menus } from "./Menus.js";
+import {
+  retainFocusModality,
+  releaseFocusModality,
+  scriptFocus,
+} from "../hooks/focusModality";
 import { asrFeedbackEvents } from "./asr/status";
 
 /**
@@ -14,6 +19,9 @@ export const CONTROLS_SELECTOR = ".ytp-right-controls";
 export const YT_CAPTION_SELECTOR = "#ytp-caption-window-container";
 export const YT_AD_SELECTOR = ".video-ads";
 export const YT_SUBTITLE_BUTTON_SELECTOR = "button.ytp-subtitles-button";
+export const YT_CAPTION_STYLE_ID = "kiss-youtube-native-captions-style";
+const YT_PLAYER_CAPTIONS_HIDDEN_ATTR = "data-kiss-native-captions-hidden";
+const YT_CAPTION_HIDDEN_ATTR = "data-kiss-native-caption-hidden";
 
 /**
  * 异步等待目标 DOM 元素挂载并执行回调。
@@ -67,14 +75,13 @@ export class YouTubePlayerUi {
   #notificationErrorUntil = 0;
   #menuFrame;
   #resizeObserver;
-  #captionPositions = new Map();
 
   closeMenu = () => {
     this.#isMenuShow = false;
     this.#menuManager?.hide();
     this.#toggleButton?.setAttribute("aria-expanded", "false");
     this.#toggleButton?.replaceChildren(createLogoSVG());
-    this.#toggleButton?.focus();
+    scriptFocus(this.#toggleButton ?? null);
     cancelAnimationFrame(this.#menuFrame);
   };
 
@@ -166,6 +173,10 @@ export class YouTubePlayerUi {
     kissControls.appendChild(toggleButton);
 
     // 使用 DomManager 挂载 React 菜单，避免直接把菜单结构散落到 provider 编排层。
+    // 焦点模态监听在此预装（同文档幂等）：scriptFocus 只在首次调用时惰性安装，
+    // 首次键盘交互（如方向键落在开关按钮上）若先于任何 scriptFocus，keydown
+    // 监听缺席会让键盘模态建立不起来、落点被静默标记吞环。
+    retainFocusModality(document);
     this.#menuManager = new DomManager({
       id: "kiss-subtitle-menus",
       className: "notranslate",
@@ -184,9 +195,11 @@ export class YouTubePlayerUi {
         this.updateMenuProps();
         toggleButton.setAttribute("aria-expanded", "true");
         this.#menuFrame = requestAnimationFrame(() => {
-          document
-            .querySelector("#kiss-subtitle-menus [role=button][tabindex='0']")
-            ?.focus();
+          scriptFocus(
+            document.querySelector(
+              "#kiss-subtitle-menus [role=button][tabindex='0'], #kiss-subtitle-menus [role=switch][tabindex='0']"
+            ) ?? null
+          );
           this.#fitMenu();
         });
       } else {
@@ -223,8 +236,14 @@ export class YouTubePlayerUi {
     window.removeEventListener("resize", this.#fitMenu);
     document.removeEventListener("fullscreenchange", this.#fitMenu);
     this.#isMenuShow = false;
-    this.#menuManager?.destroy();
-    this.#menuManager = null;
+    // 仅在本次实例确曾挂载菜单时才销毁并释放焦点模态持有——retain 与
+    // #menuManager 创建同址成对；未挂载/重复调用时 manager 为 null，
+    // 不得再扣同 doc（M3Theme/FileTranslate 仍持有）的全局引用计数。
+    if (this.#menuManager) {
+      this.#menuManager.destroy();
+      this.#menuManager = null;
+      releaseFocusModality(document);
+    }
     const kissControls =
       this.#toggleButton?.closest(".kiss-subtitle-controls") ||
       document.querySelector(".kiss-subtitle-controls");
@@ -238,15 +257,26 @@ export class YouTubePlayerUi {
    * @returns {void}
    */
   hideYtCaption() {
-    const player = this.#getVideoEl()?.closest(".html5-video-player");
+    const player = this.#getVideoEl()?.closest(
+      ".html5-video-player, #movie_player"
+    );
     const ytCaption =
       player?.querySelector(YT_CAPTION_SELECTOR) ||
       document.querySelector(YT_CAPTION_SELECTOR);
-    if (ytCaption) {
-      if (!this.#captionPositions.has(ytCaption))
-        this.#captionPositions.set(ytCaption, ytCaption.style.top);
-      ytCaption.style.top = "-10000px";
+    if (!player && !ytCaption) return;
+    if (!document.getElementById(YT_CAPTION_STYLE_ID)) {
+      const style = document.createElement("style");
+      style.id = YT_CAPTION_STYLE_ID;
+      style.textContent = `
+[${YT_PLAYER_CAPTIONS_HIDDEN_ATTR}="true"] #ytp-caption-window-container,
+[${YT_PLAYER_CAPTIONS_HIDDEN_ATTR}="true"] .ytp-caption-window-container,
+[${YT_CAPTION_HIDDEN_ATTR}="true"] {
+  display: none !important;
+}`;
+      document.head.appendChild(style);
     }
+    if (player) player.setAttribute(YT_PLAYER_CAPTIONS_HIDDEN_ATTR, "true");
+    else ytCaption.setAttribute(YT_CAPTION_HIDDEN_ATTR, "true");
   }
 
   /**
@@ -255,9 +285,15 @@ export class YouTubePlayerUi {
    * @returns {void}
    */
   showYtCaption() {
-    for (const [element, top] of this.#captionPositions)
-      element.style.top = top;
-    this.#captionPositions.clear();
+    document
+      .querySelectorAll(
+        `[${YT_PLAYER_CAPTIONS_HIDDEN_ATTR}], [${YT_CAPTION_HIDDEN_ATTR}]`
+      )
+      .forEach((element) => {
+        element.removeAttribute(YT_PLAYER_CAPTIONS_HIDDEN_ATTR);
+        element.removeAttribute(YT_CAPTION_HIDDEN_ATTR);
+      });
+    document.getElementById(YT_CAPTION_STYLE_ID)?.remove();
   }
 
   /**
@@ -295,6 +331,8 @@ export class YouTubePlayerUi {
     const label = document.createElement("div");
     const bar = document.createElement("progress");
     bar.max = 100;
+    // accent-exempt: 容器直挂 YouTube 播放器 DOM（.html5-video-player），
+    // 本仓 kt 令牌作用域不可达，var() 恒走 fallback＝死令牌，故保留字面量。
     bar.style.cssText =
       "display:block;width:100%;height:4px;margin-top:4px;accent-color:#209cee;";
     progress.append(label, bar);

@@ -5,8 +5,11 @@ import {
   getWordsWithDefault,
 } from "./libs/storage";
 import { isIframe } from "./libs/iframe";
-import { createSelectionFrameBridge } from "./libs/selectionFrameBridge";
 import { getFrameRuleUrl } from "./libs/frameRuleUrl";
+import {
+  cancelPendingIframeStartup,
+  watchForIframeContent,
+} from "./fork/iframeStartupWatcher";
 import { genEventName } from "./libs/utils";
 import { handlePing, injectScript } from "./libs/gm";
 import { matchRule } from "./libs/rules";
@@ -236,46 +239,12 @@ function hasIframeTranslatableText() {
   return Boolean(walker.nextNode());
 }
 
-async function waitForIframeTranslatableText() {
-  await waitForDocumentReady();
-  return hasIframeTranslatableText();
-}
-
-let pendingIframeStartupCleanup = null;
-
-function watchForIframeContent(isUserscript, setting, href) {
-  const relay = !isInBlacklist(href, setting.tranboxSetting?.blacklist)
-    ? createSelectionFrameBridge({})
-    : null;
-  let active = true;
-  const cleanup = () => {
-    active = false;
-    observer.disconnect();
-    window.removeEventListener("pagehide", cleanup);
-    relay?.dispose();
-    if (pendingIframeStartupCleanup === cleanup)
-      pendingIframeStartupCleanup = null;
-  };
-  const observer = new MutationObserver(() => {
-    if (!active || !hasIframeTranslatableText()) return;
-    cleanup();
-    void run(isUserscript);
-  });
-  observer.observe(document, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-  });
-  window.addEventListener("pagehide", cleanup, { once: true });
-  pendingIframeStartupCleanup = cleanup;
-}
-
 /**
  * 前端翻译器的核心运行总入口。
  * @param {boolean} isUserscript 是否作为油猴 Userscript 脚本模式运行 (false 代表作为浏览器 Extension 运行)
  */
 export async function run(isUserscript = false) {
-  pendingIframeStartupCleanup?.();
+  cancelPendingIframeStartup();
   try {
     const href = document?.location?.href || "";
     const ruleHref = getFrameRuleUrl();
@@ -326,12 +295,19 @@ export async function run(isUserscript = false) {
       blacklistStartupRecovery.cancel();
     }
 
-    // 5.1. iframe 空内容拦截：默认允许 iframe 翻译，但空 iframe 不继续挂载后续脚本
-    if (isIframe && !(await waitForIframeTranslatableText())) {
-      // Keep wrappers relaying selections, and initialize the full runtime
-      // once chapter text is inserted into a formerly empty document.
-      watchForIframeContent(isUserscript, setting, ruleHref);
-      return;
+    // srcdoc 可能在文档就绪后才填充内容，需要先启动以接收翻译指令并监听 DOM。
+    if (isIframe) {
+      await waitForDocumentReady();
+      if (document.URL !== "about:srcdoc" && !hasIframeTranslatableText()) {
+        watchForIframeContent({
+          isUserscript,
+          setting,
+          href: ruleHref,
+          hasTranslatableText: hasIframeTranslatableText,
+          onReady: run,
+        });
+        return;
+      }
     }
 
     // 6. 细粒度划词/输入框/鼠标悬停组件的专属黑名单拦截，若命中则单独禁用该交互组件
